@@ -1,0 +1,10 @@
+{
+  "name": "dream-loop-harness",
+  "private": true,
+  "type": "module",
+  "description": "Objective scoring, capture and parameter tuning for dream-loop",
+  "dependencies": {
+    "playwright-core": "1.65.1",
+    "pngjs": "^7.0.0"
+  }
+}

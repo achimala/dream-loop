@@ -9,16 +9,18 @@ license: MIT
 This is a process for you to autonomously build extremely impressive visuals, especially for 3D scenes (e.g. in a game or app).
 
 Your first step is to determine which workflow to use:
-- If the user told you to use the Plus or Pro workflow explicitly, that's your answer
-- If not, check if the user is on a low or high tier coding subscription. "Low tier" means ChatGPT Plus or equivalent. "High tier" means ChatGPT Pro. For low-tier subscriptions, use the Plus workflow. For high-tier, use the Pro workflow.
+- **Harness workflow (default).** An objective harness measures the target, builds a measured blockout, scores
+  every change against the target, keeps only measured improvements, and tunes every continuous value with an
+  optimizer. It needs Node 18+, `uv`, and a fal.ai key (`FAL_KEY` or `FAL_API_KEY`). Read
+  [references/harness/workflow.md](references/harness/workflow.md).
+- If those prerequisites are missing and can't be installed, fall back. If the user told you to use Plus or Pro,
+  do that. Otherwise use Plus for low-tier subscriptions (ChatGPT Plus or equivalent) and Pro for high-tier.
 
-Plus workflow: read [references/plus-mode/workflow.md](references/plus-mode/workflow.md)
+Plus workflow: [references/plus-mode/workflow.md](references/plus-mode/workflow.md). Pro workflow: [references/pro-mode/workflow.md](references/pro-mode/workflow.md).
 
-Pro workflow: read [references/pro-mode/workflow.md](references/pro-mode/workflow.md)
+Read only the workflow you chose. They are not inter-compatible.
 
-Do not read both documents. They are not inter-compatible.
-
-# Guidance applicable to both workflows
+# Guidance applicable to all workflows
 
 ## General
 

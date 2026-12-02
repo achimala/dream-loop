@@ -1,0 +1,114 @@
+# Dream Loop: harness workflow
+
+An objective harness replaces the LLM judge. LLMs are poor at comparing two images: they miss small
+differences, can't measure positions or colors, and stop early. Here, numbers decide what's wrong, where, by
+how much, and whether a change helped. You build the content. A numerical optimizer sets every continuous
+value. Only measured improvements are kept.
+
+`H` = `<this skill>/scripts/harness`.
+- Setup: run `cd $H && npm install` once (if npm's cache isn't writable, add `--cache .dream-loop/npm-cache`).
+  Python tools run with `uv run`.
+- Never run a dev server in the foreground: it never returns. The harness serves the project itself.
+- `capture.mjs` and `tune.mjs` drive headless Chromium on the GPU. Inside an agent sandbox the browser can't
+  launch. Start one shared browser with escalated permissions, `node $H/browser.mjs --port 9333`, keep it
+  running, and `export DREAM_CDP=http://127.0.0.1:9333`.
+
+## Tools
+
+| tool | what it does |
+|---|---|
+| `analyze_target.py` | Target → camera FOV and metric depth (MoGe-3), one mask per named element (SAM 3.1), `regions.json` (bbox, color, depth, 3D position per element), `overlay.jpg` to check. |
+| `depth_mesh.py` | Measured blockout: depth-shell meshes for terrain-like elements (geometry only), optionally continued behind occluders (`--extend`), plus `rig.json` (camera FOV, pitch, roll). |
+| `dream-runtime.js` | Scene side of the contract: tunable params, deterministic capture mode, element tagging, ID and depth passes, moved-camera views. |
+| `capture.mjs` | Deterministic capture: `beauty.png`, `ids.png`, `depth.bin`, `meta.json`, plus the same from three moved cameras (`views/`). Refuses builds that read target data. |
+| `score.py` | The judge (see below). |
+| `tune.mjs` | Optimizer, ~100 renders/s. CMA-ES on any params against the score itself (`--loss match`, default). `--mode color-match` solves element colors directly. |
+| `gen_image.py` | Textures, maps, panoramas and asset images through fal (reference crops allowed, any aspect ratio). |
+| `browser.mjs` | One shared headless Chromium for sandboxed agents. |
+| `progress.py` | Charts the ledger; overlays several runs. |
+
+### The score
+
+`match` (0-100) is 100 × (1 - mean per-pixel error). Each pixel's error is a weighted sum:
+- 35% coarse color (16 px blur, CIELAB): color, lighting, layout.
+- 30% structure (mid-scale SSIM): shapes and edges.
+- 20% detail (amount of 1-8 px texture, not its position).
+- 15% raw pixel difference.
+
+For each element, the report gives "points available" (how much `match` rises if the element were perfect)
+and directions: EV, hue, chroma, contrast, missing or excess detail, and from the ID pass, IoU and pixels to
+move or scale. It also gives worst tiles, the camera correction in degrees, focus packs and the ratchet verdict.
+Reference points: the target 100; the target blurred 3 px about 85; zoomed out 5% about 64; a flat gray image
+about 32.
+
+## Rules
+
+- **Allowed:** color and texture derived from the target. Image models can extract albedo, normal or bump maps,
+  decals and clean asset images from target crops. Geometry can be measured from the target. Distant backdrops
+  and skyboxes can use reference-derived panoramas.
+- **Banned:** any version of the target placed in front of the camera to fool the scorer (cards, projections,
+  warped copies, screen-locked overlays).
+- **Banned:** baked lighting. Albedo is de-lit. Light comes from lights, atmosphere and post-processing.
+- `score.py` enforces the rules with real-3D checks:
+  - Depth: each element must render near the target's measured distance.
+  - Moved cameras: tracked texture must move exactly as static geometry would.
+  - Copy detector: fine detail lined up pixel-for-pixel with the target means copied pixels.
+  A focus element that fails makes the ratchet REJECT the change. Far elements (< 3 px parallax) are backdrops,
+  where reference-aligned textures are allowed.
+
+## Steps
+
+### 1. Decompose the target
+
+1. Lock `.dream-loop/target.png` (see SKILL.md).
+2. Write `.dream-loop/elements.json`: every visually distinct thing in the target, in paint order (background
+   first; later entries win overlaps):
+   ```json
+   {"elements": [
+     {"id": "sky", "prompts": ["sky"], "fill": [0, 0, 1920, 500], "depth_range": [5000, null], "description": "..."},
+     {"id": "<object>", "prompts": ["<what SAM should find>"], "box": [x0, y0, x1, y1], "description": "..."},
+     {"id": "<object SAM misses by text>", "box_prompts": [[x0, y0, x1, y1]], "box_prompt_text": "<noun>"},
+     {"id": "<ui widget>", "kind": "ui", "rects": [[x0, y0, x1, y1]], "description": "..."}
+   ]}
+   ```
+   - `prompts`: SAM text prompts (instances are unioned).
+   - `box`: clips the masks.
+   - `fill`: claims still-unassigned pixels (canopy, mist, sky, ground).
+   - `depth_range`: metres; sky counts as infinite.
+   - `kind: "ui"`: screen overlays.
+   - To fix a mask: `point_prompts` `[[x, y, 1|0], ...]`, `close`/`open`/`fill_holes`, `subtract`. Use
+     `polygons` only as a last resort.
+   - `--relabel` rebuilds labels without new SAM calls.
+3. `uv run $H/analyze_target.py .dream-loop`. Check `target/overlay.jpg`: every element right, under 2% unassigned.
+
+### 2. Measured blockout
+
+1. `uv run $H/depth_mesh.py .dream-loop --out assets/geometry --elements <terrain-like ids> [--level-ref <water or flat ground>]`.
+   - `--max-depth-jump`: 0.6 for far terrain, 0.08 for near rocks.
+   - `--extend 'ground:figure,rock'` continues surfaces behind the things in front of them.
+2. Engine shell:
+   - Camera from `rig.json`. Global lights, fog, exposure, bloom and grade as params.
+   - Copy the current `dream-runtime.js`.
+   - One module per element, loaded independently, each registered with `dream.element(id, root)`.
+   - Place things from measured pixels and depths (`pixelRay`/`pixelPoint`), never by eye.
+   - Every continuous knob is a param with an honest range.
+3. `capture.mjs`, then `score.py --label r00`. This is the baseline.
+
+### 3. The loop
+
+Repeat:
+1. Take the element with the most points available. Read its row and its focus pack (`--pack <id>`: zoomed
+   target | render | error, with scored sub-tiles).
+2. Make one change: content, geometry, materials, or new assets. Back up the files first.
+3. Let the optimizer set the numbers: `tune.mjs --params '<id>.*'` (or the globals, after lighting and material
+   changes). If it reports a param `AT BOUND`, widen the range.
+4. `capture.mjs` and `score.py --prev <last accepted report> --focus <id>`. ACCEPT keeps the change and makes it
+   the new baseline. REJECT restores the backup.
+
+### 4. Exit
+
+The decision is numeric:
+- **Plateau:** stop when two hours (or your budget) of iterations raise `match` by less than one point.
+- **Budget:** stop when the user's time or cost budget is spent.
+
+Show the user compare.jpg and `progress.py`. Don't stop because it "looks close".
