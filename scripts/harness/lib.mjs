@@ -1,4 +1,4 @@
-// Shared Node helpers for capture.mjs and tune.mjs: static server, browser, PNG I/O, image loss.
+// Shared Node helpers for capture.mjs and tune.mjs: static server, browser, PNG I/O, the score at tune resolution.
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
@@ -169,54 +169,6 @@ export function blur1(src, w, h, sigma) {
 }
 
 export function channel(lab, n, c) { const o = new Float32Array(n); for (let i = 0; i < n; i++) o[i] = lab[i * 3 + c]; return o; }
-
-export function gradMag(L, w, h) {
-  const g = new Float32Array(w * h);
-  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
-    const i = y * w + x;
-    const gx = L[i + 1 - w] + 2 * L[i + 1] + L[i + 1 + w] - L[i - 1 - w] - 2 * L[i - 1] - L[i - 1 + w];
-    const gy = L[i + w - 1] + 2 * L[i + w] + L[i + w + 1] - L[i - w - 1] - 2 * L[i - w] - L[i - w + 1];
-    g[i] = Math.hypot(gx, gy);
-  }
-  return g;
-}
-
-// Precompute what the loss needs from the target once.
-export function prepTarget(tgt, weight, coarseSigma) {
-  const { w, h, rgb } = tgt, n = w * h;
-  const lab = toLab(rgb, n);
-  const chans = [0, 1, 2].map((c) => blur1(channel(lab, n, c), w, h, coarseSigma));
-  const L1 = blur1(channel(lab, n, 0), w, h, 1);
-  const g = gradMag(L1, w, h);
-  return { w, h, n, chans, g, weight, coarseSigma };
-}
-
-// loss = mean weighted coarse dE / 12  +  edgeW * (1 - weighted NCC of gradient magnitude)
-export function imageLoss(T, rgb, { edgeW = 1, colorW = 1 } = {}) {
-  const { w, h, n, weight } = T;
-  const lab = toLab(rgb, n);
-  let dE = 0, ws = 0;
-  if (colorW > 0) {
-    const ch = [0, 1, 2].map((c) => blur1(channel(lab, n, c), w, h, T.coarseSigma));
-    for (let i = 0; i < n; i++) {
-      const wt = weight[i]; if (!wt) continue;
-      const a = ch[0][i] - T.chans[0][i], b = ch[1][i] - T.chans[1][i], c = ch[2][i] - T.chans[2][i];
-      dE += wt * Math.sqrt(a * a + b * b + c * c); ws += wt;
-    }
-    dE /= ws || 1;
-  }
-  let ncc = 1;
-  if (edgeW > 0) {
-    const g = gradMag(blur1(channel(lab, n, 0), w, h, 1), w, h);
-    let sw = 0, mt = 0, mr = 0;
-    for (let i = 0; i < n; i++) { const wt = weight[i]; sw += wt; mt += wt * T.g[i]; mr += wt * g[i]; }
-    mt /= sw; mr /= sw;
-    let st = 0, sr = 0, str = 0;
-    for (let i = 0; i < n; i++) { const wt = weight[i]; if (!wt) continue; const a = T.g[i] - mt, b = g[i] - mr; st += wt * a * a; sr += wt * b * b; str += wt * a * b; }
-    ncc = str / Math.sqrt(st * sr + 1e-9);
-  }
-  return { loss: colorW * dE / 12 + edgeW * (1 - ncc), dE, ncc };
-}
 
 export function decodePixels({ w, h, data, flipY }) {
   const buf = Buffer.from(data, 'base64');

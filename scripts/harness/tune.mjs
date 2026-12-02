@@ -1,21 +1,18 @@
 #!/usr/bin/env node
 // Numerical optimizer: tunes the scene's exposed params so the render matches the target. No LLM involved.
-//   node tune.mjs --root <project> --params 'camera.*,sun.*' [--loss match|color|edges] [--elements id1,id2]
-//                 [--evals 400] [--scale 0.25] [--workers 3] [--page index.html] [--label name] [--dry]
-// --mode color-match: solve '<element>.<name>.r/g/b' colors per element mask (fast; run before CMA-ES).
-// Default --mode cma: CMA-ES over the selected params (normalized to their [min,max]); renders the scene headlessly at
-// --scale of the target size. --loss is a comma list of terms, each optionally weighted (term:weight):
-//   color  = coarse CIELAB dE / 12            (color, lighting, layout)
-//   edges  = 1 - NCC of edge maps             (shape alignment)
-// match = the score itself (score.py's four parts and weights, at --scale): the DEFAULT and the safe choice; proxies
-//          like color alone can 'improve' while the real score falls (e.g. color-only camera tuning).
-// 'both' = color,edges. All terms are weighted by target element masks (UI elements always excluded). Writes the best values into
-// <root>/params.json only if they beat the starting point. Run it after any change to camera, layout, lights,
-// fog, exposure or color grading, and whenever score.py reports a camera correction.
+//   node tune.mjs --root <project> --params 'camera.*,sun.*' [--elements id1,id2] [--evals 400] [--scale 0.25]
+//                 [--workers 3] [--page index.html] [--label name] [--dry]
+// Default --mode cma: CMA-ES over the selected params (normalized to their [min,max]) against the score itself
+// (score.py's match, at --scale), renders the scene headlessly. Never optimize a proxy: proxies like colour alone can
+// 'improve' while the real score falls. --elements limits the score to those elements' target masks (UI is always
+// excluded).
+// --mode color-match: solve '<element>.<name>.r/g/b' colours per element mask (fast; run before CMA-ES).
+// Writes the best values (only if they beat the starting point) where the runtime reads them last. Run it after any
+// change to camera, layout, lights, fog, exposure or colour grading, and whenever score.py reports a camera correction.
 import fs from 'node:fs';
 import path from 'node:path';
-import { arg, serve, launchBrowser, openScene, readPNG, writePNG, downsampleRGB, downsampleLabels, prepTarget,
-  imageLoss, decodePixels, rgbToRGBA, prepMatch, matchLoss } from './lib.mjs';
+import { arg, serve, launchBrowser, openScene, readPNG, writePNG, downsampleRGB, downsampleLabels,
+  decodePixels, rgbToRGBA, prepMatch, matchLoss } from './lib.mjs';
 
 const root = path.resolve(arg('root', '.'));
 const page = arg('page', 'index.html');
@@ -24,7 +21,6 @@ const scale = parseFloat(arg('scale', '0.25'));
 const maxEvals = parseInt(arg('evals', '3000'));
 const patience = parseInt(arg('patience', '40')); // generations without improvement before stopping
 const workers = parseInt(arg('workers', '3'));
-const lossMode = arg('loss', 'match');
 const label = arg('label', new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19));
 const pats = String(arg('params', '*')).split(',').map((p) => new RegExp('^' + p.trim().replace(/[.]/g, '\\.').replace(/\*/g, '.*') + '$'));
 const onlyEls = arg('elements') ? String(arg('elements')).split(',') : null;
@@ -44,12 +40,8 @@ for (let i = 0; i < weight.length; i++) {
   const el = idx[lab[i]];
   weight[i] = el && el.kind === 'ui' ? 0 : onlyEls ? (el && onlyEls.includes(el.id) ? 1 : 0) : 1;
 }
-const T = prepTarget(tgt, weight, 8 * scale);
-const terms = Object.fromEntries(String(lossMode === 'both' ? 'color,edges' : lossMode).split(',').map((t) => {
-  const [k, w] = t.split(':'); return [k.trim(), w ? parseFloat(w) : 1]; }));
-for (const k of Object.keys(terms)) if (!['match', 'color', 'edges'].includes(k)) throw new Error(`unknown loss term ${k}`);
-const lossOpts = { colorW: terms.color || 0, edgeW: terms.edges || 0 };
-const MP = terms.match ? prepMatch(tgt, weight, scale) : null;
+if (arg('loss') && arg('loss') !== 'match') throw new Error('--loss is gone: tune.mjs always optimizes the score itself');
+const MP = prepMatch(tgt, weight, scale);
 
 const { server, port, violations } = await serve(root);
 const browser = await launchBrowser();
@@ -71,10 +63,8 @@ try {
     if (img.w !== tgt.w || img.h !== tgt.h) throw new Error(`render ${img.w}x${img.h} != expected ${tgt.w}x${tgt.h}; the canvas must fill the window at DPR 1`);
     evals++;
     const pen = u.reduce((s, v) => s + (v < 0 ? v * v : v > 1 ? (v - 1) ** 2 : 0), 0);
-    const base = lossOpts.colorW || lossOpts.edgeW ? imageLoss(T, img.rgb, lossOpts) : { loss: 0, dE: NaN, ncc: NaN };
-    let loss = base.loss, mt = NaN;
-    if (terms.match) { const m = matchLoss(MP, img.rgb); mt = m.match; loss += terms.match * m.loss * 10; }
-    return { ...base, loss, mt, pen, img };
+    const m = matchLoss(MP, img.rgb);
+    return { loss: m.loss * 10, mt: m.match, pen, img };
   };
   const evalBatch = async (us) => {
     const res = new Array(us.length); let next = 0;
@@ -83,9 +73,8 @@ try {
   };
 
   const start = (await evalBatch([x0]))[0];
-  console.log(`tuning ${keys.length} params (${keys.join(', ')}) at ${tgt.w}x${tgt.h}, loss=${lossMode}${onlyEls ? ` on ${onlyEls.join(',')}` : ''}`);
-  const parts = (r) => [`match~ ${r.mt.toFixed(2)}`, `dE ${r.dE.toFixed(2)}`, `edge ncc ${r.ncc.toFixed(3)}`]
-    .filter((x) => !x.includes('NaN')).join(', ');
+  console.log(`tuning ${keys.length} params (${keys.join(', ')}) at ${tgt.w}x${tgt.h}${onlyEls ? ` on ${onlyEls.join(',')}` : ''}`);
+  const parts = (r) => `match~ ${r.mt.toFixed(2)}`;
   console.log(`start loss ${start.loss.toFixed(4)} (${parts(start)})`);
   if (arg('dry')) throw Object.assign(new Error('dry run'), { dry: true });
 
@@ -113,7 +102,7 @@ try {
       const r = (await evalBatch([toU(vals)]))[0];
       if (r.loss < best.f) best = { f: r.loss, u: toU(vals), r };
       hist.push({ evals, best: best.f });
-      console.log(`  color-match iter ${it}: loss ${r.loss.toFixed(4)} (dE ${r.dE.toFixed(2)})`);
+      console.log(`  color-match iter ${it}: loss ${r.loss.toFixed(4)} (${parts(r)})`);
       for (const [e, trip] of Object.entries(groups)) {
         const tm = tMean[e], rm = meanIn(r.img.rgb, elIndex[e]);
         if (!tm || !rm) continue;
@@ -188,12 +177,12 @@ try {
   fs.mkdirSync(outDir, { recursive: true });
   const bestVals = toVals(best.u);
   // the search reuses each region's slide between full searches; decide on exact (full) values
-  const exact = (r) => (terms.match && !(lossOpts.colorW || lossOpts.edgeW) ? matchLoss(MP, r.img.rgb, { full: true }).loss * 10 * terms.match : r.loss);
+  const exact = (r) => matchLoss(MP, r.img.rgb, { full: true }).loss * 10;
   const improved = exact(best.r) < exact(start) - 1e-4;
   writePNG(path.join(outDir, 'before.png'), tgt.w, tgt.h, rgbToRGBA(start.img));
   writePNG(path.join(outDir, 'after.png'), tgt.w, tgt.h, rgbToRGBA(best.r.img));
-  fs.writeFileSync(path.join(outDir, 'log.json'), JSON.stringify({ keys, start: { loss: start.loss, dE: start.dE, ncc: start.ncc, values: toVals(x0) },
-    best: { loss: best.f, dE: best.r.dE, ncc: best.r.ncc, values: bestVals }, evals, lossMode, elements: onlyEls, hist }, null, 1));
+  fs.writeFileSync(path.join(outDir, 'log.json'), JSON.stringify({ keys, start: { loss: start.loss, match: start.mt, values: toVals(x0) },
+    best: { loss: best.f, match: best.r.mt, values: bestVals }, evals, elements: onlyEls, hist }, null, 1));
   console.log(`\n${improved ? 'IMPROVED' : 'NO IMPROVEMENT'}: loss ${start.loss.toFixed(4)} -> ${best.f.toFixed(4)}  (${parts(start)}  ->  ${parts(best.r)}) in ${evals} renders`);
   for (const k of keys) {
     const a = spec[k].value, b = bestVals[k];
@@ -221,8 +210,8 @@ try {
     const fresh = await openScene(browser, port, page, tgt.w, tgt.h);
     const px = await fresh.page.evaluate(() => window.__dream.pixels());
     const img = decodePixels(px);
-    const chk = terms.match ? matchLoss(MP, img.rgb, { full: true }).match : imageLoss(T, img.rgb, lossOpts).loss;
-    const want = terms.match ? matchLoss(MP, best.r.img.rgb, { full: true }).match : best.r.loss;
+    const chk = matchLoss(MP, img.rgb, { full: true }).match;
+    const want = matchLoss(MP, best.r.img.rgb, { full: true }).match;
     if (Math.abs(chk - want) > Math.max(0.3, Math.abs(want) * 0.01)) {
       console.log(`WARNING: reloaded scene gives ${chk.toFixed(3)} but the tuned state gave ${want.toFixed(3)}: some saved value `
         + `is shadowed or not applied at load (duplicate param names? values applied only via set()?). Fix before trusting this.`);

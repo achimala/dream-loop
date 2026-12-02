@@ -37,7 +37,6 @@ FLOOR = 0.15        # minimum mean blank error per pixel when normalizing an ele
 
 W_COARSE, W_STRUCT, W_DETAIL, W_PIXEL = 0.35, 0.30, 0.20, 0.15
 UNLIT_FLAG = 0.5    # share of an element's brightness that may survive with all lights off (lit windows, lamps, emissive trim)
-TAU_COARSE, TAU_DETAIL, TAU_PIXEL = 12.0, 0.7, 25.0
 TILE_COLS, TILE_ROWS = 16, 9
 
 

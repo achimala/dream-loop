@@ -22,7 +22,7 @@ value. Only measured improvements are kept.
 | `dream-runtime.js` | Scene side of the contract: tunable params, deterministic capture mode, element tagging, ID and depth passes, moved-camera views. |
 | `capture.mjs` | Deterministic capture: `beauty.png`, `ids.png`, `depth.bin`, `meta.json`, plus the same from three moved cameras (`views/`). Refuses builds that read target data. |
 | `score.py` | The judge (see below). |
-| `tune.mjs` | Optimizer, ~100 renders/s. CMA-ES on any params against the score itself (`--loss match`, default). `--mode color-match` solves element colors directly. |
+| `tune.mjs` | Optimizer, ~30 renders/s. CMA-ES on any params against the score itself. `--mode color-match` solves element colors directly. |
 | `gen_image.py` | Textures, maps, panoramas and asset images through fal (reference crops allowed, any aspect ratio). |
 | `browser.mjs` | One shared headless Chromium for sandboxed agents. |
 | `progress.py` | Charts the ledger; overlays several runs. |
@@ -31,7 +31,7 @@ value. Only measured improvements are kept.
 | `map.py` | `.dream-loop/map.md`: where every element's code, params and assets live. |
 | `around.py` | Look-around check (with `capture.mjs --around 1`): holes, back faces and camera-locked parts in 11 views away from the target camera. |
 | `alive.py` | Motion check (with `capture.mjs --clip 1`): does each planned motion move smoothly, does anything flicker, does every frame keep the look. |
-| `rebuild.mjs` | At a plateau: rebuilds the top elements from scratch in parallel fresh agent sessions (git worktrees), merges the winners, scores the result. |
+| `rebuild.mjs` | Rounds of parallel workers: each top element gets a git worktree and a fresh agent session; merges the winners that pass the checks, scores the result. |
 
 ### The score
 
@@ -133,33 +133,20 @@ Most of a loop's time is model round trips, not tools, and one serial agent plat
 3. `rebuild.mjs merge`: merges every worker that beat the baseline and passes the real-3D checks, then scores the
    result. Keep it if the frame `match` rose; revert any merge that breaks a check.
 4. Next round with the new top elements. Measured: from a scaffold at 22, one round of six 15-minute workers reached
-   36-40 (a serial run needed about 100 minutes for 40).
+   39.7 (a serial run needed about 100 minutes for 40). From a plateaued serial build, three parallel rebuilds gained
+   +4.3 (vista) and +3.4 (greenhouse) merged, where the same build's in-session rebuild gained +0.6: fresh sessions
+   with one job beat a long session's context.
+5. Workers run at high reasoning effort: low effort answered 26% faster and ran 44% more experiments in the same
+   15 minutes, but gained 9% less and used as many tokens.
+
+If you can't start agent sessions (no CLI available), rebuild the top element yourself the same way: replace it
+entirely, judge only the final result against the baseline, keep it if the frame `match` improved.
 
 ### The loop (small fixes between rounds)
 
 For a single change, one call does everything: `node $H/try.mjs --root . --focus <id> [--tune '<id>.*'] --why "..."`
 tunes, captures, scores, and keeps the change (commit) or restores the last kept state, printing about six lines.
 Don't capture, score or back up by hand. Open images only when the numbers can't tell you what's wrong.
-
-### Rebuild on plateau
-
-At a plateau, the elements with the most points available are stuck in local optima that edits can't leave.
-Rebuilding them from scratch, each in a fresh agent session, measurably works: on a plateaued build (40.1), three
-parallel 25-minute rebuilds of its top elements gained +0.9, +1.9 and +1.3 alone and +4.3 merged, while the same
-build's own in-session rebuild gained +0.6.
-
-1. `node $H/rebuild.mjs start --root . --baseline <latest accepted report.json> --elements <top 3 by points
-   available> [--cli codex|claude] [--model <id>]`. It commits the build as the baseline, gives each element a git
-   worktree and a fresh agent session with one job: replace that element's implementation (25 minutes).
-2. `node $H/rebuild.mjs status --root .` every few minutes. Don't do the workers' jobs yourself meanwhile.
-3. `node $H/rebuild.mjs merge --root .` merges every rebuild that beat the baseline (best first), then captures and
-   scores the merged build. On a merge conflict it stops and says how to resolve it (keep both sides' removals and
-   both sides' additions); resolve, commit, rerun merge.
-4. Keep the merged build if it beats the baseline. Resume the loop from it, and rebuild again at the next plateau.
-   Stop when a round of rebuilds doesn't beat its baseline.
-
-If you can't start agent sessions (no CLI available), rebuild the top element yourself the same way: replace it
-entirely, judge only the final result against the baseline, keep it if the frame `match` improved.
 
 ### 4. Exit the match stage
 
