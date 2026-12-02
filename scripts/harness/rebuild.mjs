@@ -3,7 +3,7 @@
 // in a fresh agent session in its own git worktree, then merge the winners and score the result.
 //
 //   node rebuild.mjs start  --root <project> --baseline <report.json> --elements a,b,c [--cli codex|claude]
-//                           [--model <id>] [--minutes 25]
+//                           [--model <id>] [--minutes 25] [--effort low|medium|high]
 //   node rebuild.mjs status --root <project>
 //   node rebuild.mjs merge  --root <project>        (merge every rebuild that beat the baseline, then score)
 //   node rebuild.mjs stop   --root <project>
@@ -74,22 +74,22 @@ function brief(el, base, minutes) {
   return `This project is a three.js scene built with the dream-loop skill (at ${SKILL}; read its SKILL.md and references/harness/workflow.md) to match the target. The score report of the current build is .dream-loop/scores/baseline/report.json (match ${base.global.score}) and its capture is .dream-loop/captures/baseline.
 
 The build has plateaued. You are one of several parallel rebuild workers. Your job: REBUILD the \`${el}\` element (${row.points_available ?? '?'} points available; see its row in the report and its description in .dream-loop/elements.json) from scratch and replace its current implementation. Take a bold, complete approach rather than tweaking what exists. Rules:
-- First find what renders this element (its dream.element registration and the builders it calls). Put the new implementation in its own module(s) (for example src/elements/${el}.js) and its own params file and assets. In shared files (main.js, shared modules), only remove the old code for ${el} and add the lines that load the new module; leave every other element's code and every other element unchanged. Other workers are rebuilding other elements in parallel and your changes will be merged with theirs.
+- Start with .dream-loop/map.md (where every element's code, params and assets live) instead of searching the tree. If src/elements/${el}.js exists, the element is that one module (build / params / apply / update): rewrite it and add your own assets; touch nothing else. Otherwise put the new implementation in its own module(s) and in shared files only remove the old ${el} code and add the lines that load the new module. Other workers are rebuilding other elements in parallel and your changes will be merged with theirs.
 - The skill's rules hold: measured geometry and placement, every surface lit by the scene's lights (the lights-off check must pass), no copies of the target in front of the camera.
-- Use the harness (H=${H}): focus pack, depth_mesh.py, gen_image.py, tune.mjs. Capture and score as often as useful with \`--prev .dream-loop/scores/baseline/report.json --focus ${el}\`. Individual steps don't need to be ACCEPTed; what counts is the final result.
+- Evaluate every version with one call: \`node ${H}/try.mjs --root . --focus ${el} --keep [--tune '${el}.*'] --why "<what changed>"\` (tune, capture, score and checkpoint in one step; it prints ~6 lines). Individual versions don't need to be ACCEPTed; what counts is the final result. Open images only when the numbers can't tell you what's wrong, and prefer the focus pack's side.jpg.
 - Time budget: ${minutes} minutes. Don't use the plateau exit.
-- At the end, leave the best version you found in place (or the baseline if nothing beat it), run a final capture and \`score.py .dream-loop <capture> --prev .dream-loop/scores/baseline/report.json --focus ${el} --label rebuild-final\`, and report the final match, the element's score and what you built in three lines. Don't commit; the conductor does.
+- At the end: \`node ${H}/try.mjs --root . --restore-best\`, then \`node ${H}/capture.mjs --root . --out .dream-loop/captures/rebuild-final\` and \`uv run ${H}/score.py .dream-loop .dream-loop/captures/rebuild-final --prev .dream-loop/scores/baseline/report.json --focus ${el} --label rebuild-final\`, and report the final match, the element's score and what you built in three lines.
 Don't download assets from the internet; fal.ai is fine. Work autonomously without asking questions.`;
 }
 
-function launch(cli, model, wdir, text, log) {
+function launch(cli, model, wdir, text, log, effort = 'high') {
   const out = fs.openSync(log, 'a');
   let bin, args;
   if (cli === 'claude') {
     bin = 'claude'; args = ['-p', text, '--permission-mode', 'bypassPermissions', '--output-format', 'stream-json', '--verbose', ...(model ? ['--model', model] : [])];
   } else {
     bin = 'codex'; args = ['exec', '--json', '--skip-git-repo-check', '--approve-for-me', ...(model ? ['-m', model] : []),
-      '-c', 'model_reasoning_effort="high"', '-c', 'sandbox_workspace_write.network_access=true',
+      '-c', `model_reasoning_effort="${effort}"`, '-c', 'sandbox_workspace_write.network_access=true',
       '--add-dir', H, '--add-dir', path.join(process.env.HOME || '', '.cache', 'uv'), '-C', wdir, text];
   }
   const p = spawn(bin, args, { cwd: wdir, detached: true, stdio: ['ignore', out, out] });
@@ -99,7 +99,11 @@ function launch(cli, model, wdir, text, log) {
 
 function finalOf(w) {
   const rep = path.join(w.dir, '.dream-loop', 'scores', 'rebuild-final', 'report.json');
-  if (fs.existsSync(rep)) { const r = readJSON(rep); return { match: r.global.score, report: rep, final: true }; }
+  if (fs.existsSync(rep)) {
+    const r = readJSON(rep);
+    const fails = r.elements.filter((e) => e.id === w.element && (e.view_dependent || e.baked_lighting || e.depth_flag)).length > 0;
+    return { match: r.global.score, report: rep, final: true, fails };
+  }
   const led = path.join(w.dir, '.dream-loop', 'ledger.jsonl');
   if (!fs.existsSync(led)) return null;
   const rows = fs.readFileSync(led, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
@@ -108,7 +112,10 @@ function finalOf(w) {
 
 if (cmd === 'start') {
   const baseline = path.resolve(arg('baseline'));
-  const els = String(arg('elements')).split(',').filter(Boolean);
+  const els = String(arg('elements') ?? '').split(',').filter(Boolean);
+  const known = new Set(readJSON(path.join(dl, 'target', 'regions.json')).elements.map((e) => e.id));
+  const bad = els.filter((e) => !known.has(e));
+  if (!els.length || bad.length) throw new Error(`--elements must list target element ids${bad.length ? `; unknown: ${bad.join(', ')}` : ''}`);
   const cli = arg('cli', 'codex'), model = arg('model', ''), minutes = parseInt(arg('minutes', '25'));
   if (!fs.existsSync(baseline)) throw new Error(`no baseline report at ${baseline}`);
   fs.mkdirSync(rdir, { recursive: true });
@@ -122,7 +129,12 @@ if (cmd === 'start') {
     git(['worktree', 'add', '-q', '-b', `rebuild/${el}`, wdir, head]);
     const b = seedDreamLoop(wdir, baseline);
     const log = path.join(rdir, `${el}.log`);
-    const pid = launch(cli, model, wdir, brief(el, b, minutes), log);
+    // workers evaluate with try.mjs: give each a baseline state at the copied baseline
+    fs.mkdirSync(path.join(wdir, '.dream-loop', 'try'), { recursive: true });
+    fs.writeFileSync(path.join(wdir, '.dream-loop', 'try', 'state.json'), JSON.stringify({ report: path.join(wdir, '.dream-loop', 'scores', 'baseline', 'report.json'),
+      commit: head, n: 0, kept: 0 }, null, 1));
+    spawnSync('uv', ['run', path.join(H, 'map.py'), wdir, '--report', path.join(wdir, '.dream-loop', 'scores', 'baseline', 'report.json')], { stdio: 'ignore' });
+    const pid = launch(cli, model, wdir, brief(el, b, minutes), log, arg('effort', 'high'));
     st.workers.push({ element: el, dir: wdir, branch: `rebuild/${el}`, pid, log, merged: false });
     console.log(`started ${el}: ${wdir} (pid ${pid}, log ${path.relative(root, log)})`);
   }
@@ -154,6 +166,7 @@ if (cmd === 'start') {
     .sort((a, b) => (b.f?.match ?? -1e9) - (a.f?.match ?? -1e9));
   for (const { w, f } of ready) {
     if (!f || f.match <= st.base_match) { w.skipped = true; console.log(`skip ${w.element}: ${f ? f.match : 'no score'} does not beat the baseline ${st.base_match}`); continue; }
+    if (f.fails) { w.skipped = true; console.log(`skip ${w.element}: its final version fails the real-3D checks (view-dependent, baked lighting or wrong depth)`); continue; }
     git(['add', '-A'], w.dir);
     git(['-c', 'user.name=dream-loop', '-c', 'user.email=dream-loop@localhost', 'commit', '-q', '--allow-empty', '-m', `rebuild ${w.element} (${f.match})`], w.dir);
     const r = git(['-c', 'user.name=dream-loop', '-c', 'user.email=dream-loop@localhost', '-c', 'merge.conflictStyle=diff3', 'merge', '--no-ff', '--no-edit', w.branch], root, false);
@@ -177,6 +190,9 @@ the common baseline. Then \`git add\` the files, \`git commit --no-edit\`, and r
   const c = spawnSync(process.execPath, [path.join(H, 'capture.mjs'), '--root', arg('serve-root', root), '--dl', dl, '--out', cap], { stdio: 'inherit', cwd: root });
   if (c.status !== 0) { console.log('capture failed; fix the merged build, then capture and score it yourself'); process.exit(4); }
   spawnSync('uv', ['run', path.join(H, 'score.py'), dl, cap, '--label', label, '--prev', st.baseline], { stdio: 'inherit', cwd: root });
+  const mr = readJSON(path.join(dl, 'scores', label, 'report.json'));
+  const bad = mr.elements.filter((e) => e.view_dependent || e.baked_lighting || e.depth_flag).map((e) => e.id);
+  if (bad.length) console.log(`\nWARNING: in the merged build ${bad.join(', ')} fail the real-3D checks. Revert the merge that broke them (git log --merges) and rescore.`);
   console.log(`\nmerged ${merged.join(', ')}. If the frame match beat ${st.base_match} keep it (it is committed); otherwise \`git reset --hard ${st.head}\`` +
     ` or revert the worst rebuild's merge commit and rescore.`);
 } else if (cmd === 'stop') {

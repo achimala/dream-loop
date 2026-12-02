@@ -58,6 +58,8 @@ def main():
     ap.add_argument("--step", type=int, default=4)
     ap.add_argument("--level-ref", default=None)
     ap.add_argument("--max-depth-jump", type=float, default=0.06, help="relative depth jump that cuts a triangle")
+    ap.add_argument("--seam", type=int, default=2, help="grid cells each surface continues behind nearer neighbours "
+                    "(at its own extrapolated depth), so occlusion edges show surface instead of cracks; 0 = off")
     ap.add_argument("--extend", default="", help="continue surfaces behind occluders, e.g. 'ground:person,rock;cliff:tree' "
                     "(element:occluder,occluder;...): the element's measured depth is interpolated across the occluders' pixels "
                     "so moving the camera reveals surface, not holes")
@@ -71,6 +73,7 @@ def main():
     labels = np.asarray(Image.open(os.path.join(dl, "target", "labels.png")))
     H, W = depth.shape
     ids = {e["id"]: e["index"] for e in regions["elements"]}
+    sky_like = {e["id"] for e in regions["elements"] if e.get("kind") == "ui" or (e.get("depth_m") or {}).get("valid_pct", 100) < 50}
 
     u = (np.arange(W) + 0.5) / W; v = (np.arange(H) + 0.5) / H
     X = ((u[None, :] - K[0, 2]) / K[0, 0]) * depth
@@ -149,6 +152,26 @@ def main():
             pts = np.stack([Xg, -Yg, -d], -1) @ R.T
             occ_cells = np.isin(labels[np.ix_(cy, cx)], [ids[o] for o in ext[eid] if o in ids])
             cell = cell | occ_cells
+        if a.seam > 0 and eid not in ext:
+            # continue the surface a few cells behind nearer neighbours: extrapolate its own depth (nearest own
+            # corner) into a ring around it, keep ring cells whose real content is nearer (in front of it)
+            own_pt = np.zeros((h, w), bool)
+            own_pt[:-1, :-1] |= cell; own_pt[1:, :-1] |= cell; own_pt[:-1, 1:] |= cell; own_pt[1:, 1:] |= cell
+            own_pt &= np.isfinite(d)
+            if own_pt.any():
+                idx = ndi.distance_transform_edt(~own_pt, return_distances=False, return_indices=True)
+                dfill = d[idx[0], idx[1]]
+                ring = ndi.binary_dilation(cell, iterations=a.seam) & ~cell
+                dc = np.nanmean(np.stack([d[:-1, :-1], d[1:, :-1], d[:-1, 1:], d[1:, 1:]]), 0)
+                fc = np.nanmean(np.stack([dfill[:-1, :-1], dfill[1:, :-1], dfill[:-1, 1:], dfill[1:, 1:]]), 0)
+                ring &= ~(dc >= fc * 0.97)          # only where something nearer covers it (not where it is open sky/far)
+                ring &= ~np.isin(labels[np.ix_(cy, cx)], [ids[x] for x in ids if x in sky_like])
+                if ring.any():
+                    d = np.where(own_pt, d, dfill)
+                    uu = (gx + 0.5) / W; vv = (gy + 0.5) / H
+                    Xg = ((uu[None, :] - K[0, 2]) / K[0, 0]) * d; Yg = ((vv[:, None] - K[1, 2]) / K[1, 1]) * d
+                    pts = np.stack([Xg, -Yg, -d], -1) @ R.T
+                    cell = cell | ring
         fin = np.isfinite(d)
         c00, c10, c01, c11 = fin[:-1, :-1], fin[1:, :-1], fin[:-1, 1:], fin[1:, 1:]
         d00, d10, d01, d11 = d[:-1, :-1], d[1:, :-1], d[:-1, 1:], d[1:, 1:]

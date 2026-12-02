@@ -26,6 +26,9 @@ value. Only measured improvements are kept.
 | `gen_image.py` | Textures, maps, panoramas and asset images through fal (reference crops allowed, any aspect ratio). |
 | `browser.mjs` | One shared headless Chromium for sandboxed agents. |
 | `progress.py` | Charts the ledger; overlays several runs. |
+| `scaffold.py` | Starting build in seconds: measured shells, sky, lights, HUD placeholders, one module per element. |
+| `try.mjs` | One call per experiment: tune, capture, score, keep (commit) or restore. `--keep` / `--restore-best` for rebuild checkpoints. |
+| `map.py` | `.dream-loop/map.md`: where every element's code, params and assets live. |
 | `around.py` | Look-around check (with `capture.mjs --around 1`): holes, back faces and camera-locked parts in 11 views away from the target camera. |
 | `alive.py` | Motion check (with `capture.mjs --clip 1`): does each planned motion move smoothly, does anything flicker, does every frame keep the look. |
 | `rebuild.mjs` | At a plateau: rebuilds the top elements from scratch in parallel fresh agent sessions (git worktrees), merges the winners, scores the result. |
@@ -104,37 +107,39 @@ Calibration (measured on two targets):
    - `--relabel` rebuilds labels without new SAM calls.
 3. `uv run $H/analyze_target.py .dream-loop`. Check `target/overlay.jpg`: every element right, under 2% unassigned.
 
-### 2. Measured blockout
+### 2. Starting build (seconds, not minutes)
 
-1. `uv run $H/depth_mesh.py .dream-loop --out assets/geometry --elements <terrain-like ids> [--level-ref <water or flat ground>]`.
-   - `--max-depth-jump`: 0.6 for far terrain, 0.08 for near rocks.
-   - `--extend 'ground:figure,rock'` continues surfaces behind the things in front of them.
-2. Engine shell:
-   - Camera from `rig.json`. Global lights, fog, exposure, bloom and grade as params.
-   - Copy the current `dream-runtime.js`.
-   - One module per element, loaded independently, each registered with `dream.element(id, root)`.
-   - Place things from measured pixels and depths (`pixelRay`/`pixelPoint`), never by eye.
-   - Every continuous knob is a param with an honest range.
-3. `capture.mjs`, then `score.py --label r00`. This is the baseline.
+1. `uv run $H/scaffold.py . [--level-ref <water or flat ground>]`. From the target analysis it generates a measured,
+   lit, tunable project: depth shells for every solid element (with seam skirts and a backstop so occlusion edges
+   don't crack), a sky dome from the target's sky colours by elevation, discs for far sky objects, HUD placeholders
+   at the UI rectangles, camera/sun/sky light/fog/exposure params, and **one module per element**
+   (`src/elements/<id>.js`: build / params / apply / update). Replacing an element means rewriting its module only,
+   so parallel workers never touch the same files.
+2. Fit the lights and colours: `node $H/tune.mjs --root . --params 'sun.*,hemi.*,fog.*,exposure'`, then
+   `--mode color-match --params '*.albedo.*'`.
+3. `node $H/try.mjs --root . --init` commits this as the baseline and scores it. `uv run $H/map.py . --report <it>`
+   writes `.dream-loop/map.md`: where every element's code, params and assets live. Read it instead of searching.
 
-### 3. The loop
+Measured: the scaffold plus a 45-second tune scores like a hand-written blockout that took 20 minutes.
 
-Repeat:
-1. Take the element with the most points available. Read its row and its focus pack (`--pack <id>`: zoomed
-   target | render | error, with scored sub-tiles).
-2. Make one change: content, geometry, materials, or new assets. Back up the files first.
-3. Let the optimizer set the numbers: `tune.mjs --params '<id>.*'` (or the globals, after lighting and material
-   changes). If it reports a param `AT BOUND`, widen the range.
-4. `capture.mjs` and `score.py --prev <last accepted report> --focus <id>`. ACCEPT keeps the change and makes it
-   the new baseline. REJECT restores the backup.
+### 3. Rounds of parallel workers
 
-### 4. Exit
+Most of a loop's time is model round trips, not tools, and one serial agent plateaus. Work in rounds instead:
 
-The decision is numeric:
-- **Plateau:** after the first 20 minutes, run `uv run $H/progress.py .dream-loop --plateau` every few
-  iterations. When it reports PLATEAU (best `match` up less than 0.5 in 10 minutes), small edits have stopped
-  paying. Don't tweak further: **rebuild** (below). Stop when a rebuild fails to beat the baseline.
-- **Budget:** stop when the user's time or cost budget is spent.
+1. `node $H/rebuild.mjs start --root . --baseline <latest kept report> --elements <top 4-8 by points available>
+   --minutes 15`. Each element gets its own git worktree and a fresh agent session with one job: make that element
+   match (replace its module). Workers evaluate every version with one `try.mjs` call.
+2. `rebuild.mjs status`; don't do the workers' jobs meanwhile.
+3. `rebuild.mjs merge`: merges every worker that beat the baseline and passes the real-3D checks, then scores the
+   result. Keep it if the frame `match` rose; revert any merge that breaks a check.
+4. Next round with the new top elements. Measured: from a scaffold at 22, one round of six 15-minute workers reached
+   36-40 (a serial run needed about 100 minutes for 40).
+
+### The loop (small fixes between rounds)
+
+For a single change, one call does everything: `node $H/try.mjs --root . --focus <id> [--tune '<id>.*'] --why "..."`
+tunes, captures, scores, and keeps the change (commit) or restores the last kept state, printing about six lines.
+Don't capture, score or back up by hand. Open images only when the numbers can't tell you what's wrong.
 
 ### Rebuild on plateau
 
@@ -155,6 +160,16 @@ build's own in-session rebuild gained +0.6.
 
 If you can't start agent sessions (no CLI available), rebuild the top element yourself the same way: replace it
 entirely, judge only the final result against the baseline, keep it if the frame `match` improved.
+
+### 4. Exit the match stage
+
+The decision is numeric:
+- **Rounds:** stop when a round of parallel workers doesn't beat its baseline (or gains less than 1 point).
+- **Plateau (serial work):** `uv run $H/progress.py .dream-loop --plateau` reports PLATEAU when the best `match` rose
+  less than 0.5 in 10 minutes. Don't keep tweaking: start a round.
+- **Budget:** stop when the user's time or cost budget is spent.
+
+Then the two stages below.
 
 ## After the match: a world, not a still
 
