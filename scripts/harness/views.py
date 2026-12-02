@@ -145,11 +145,16 @@ def novel_view_checks(capdir, T, labels, td, s, regions, error_maps, subscores, 
         # view-dependent tricks don't.
         motion = {}
         Rb = np.asarray(Image.open(os.path.join(capdir, "beauty.png")).convert("RGB").resize((W, H))).astype(np.float32) / 255
+        idv = None   # the moved view's own ID pass: which element each moved-view pixel belongs to
+        if os.path.exists(os.path.join(vd, "ids.png")):
+            a_ = np.asarray(Image.open(os.path.join(vd, "ids.png")).convert("RGB").resize((W, H), Image.NEAREST)).astype(np.int32)
+            ok_ = (a_[..., 2] > 200) & ((a_[..., 0] ^ 0x5A) == a_[..., 1])
+            idv = np.where(ok_, a_[..., 0], 0)
         if rdepth is not None and idlab is not None:
             for r in regions:
                 if r.get("kind") == "ui":
                     continue
-                tm = track_motion(Rb, R, idlab, rdepth, cam0, cam1, r["index"], W, H, exclude=ui)
+                tm = track_motion(Rb, R, idlab, rdepth, cam0, cam1, r["index"], W, H, exclude=ui, idv=idv)
                 if tm:
                     motion[r["id"]] = tm
         M = error_maps(Tw, R)
@@ -207,7 +212,7 @@ def _ncc_search(img, patch, cx, cy, R):
     return x0 + i + w // 2, y0 + j + h // 2, best, best - second  # position, score, uniqueness margin
 
 
-def track_motion(Rb, Rv, idlab, rdepth, cam0, cam1, el_index, W, H, n=24, ps=15, rng=None, exclude=None):
+def track_motion(Rb, Rv, idlab, rdepth, cam0, cam1, el_index, W, H, n=24, ps=15, rng=None, exclude=None, idv=None):
     """Track textured patches of one element from the base render into the moved render and compare with where static
     geometry would move them (from the render's own depth). Returns (median error px, median predicted px, n tracked)."""
     rng = rng or np.random.default_rng(0)
@@ -244,9 +249,15 @@ def track_motion(Rb, Rv, idlab, rdepth, cam0, cam1, el_index, W, H, n=24, ps=15,
         pred = math.hypot(px - x, py - y)
         if not (hp < px < W - hp - 1 and hp < py < H - hp - 1):
             continue
+        # still visible in the moved view? (a nearer element may cover it after the move: parallax occlusion)
+        if idv is not None and idv[int(round(py)), int(round(px))] != el_index:
+            continue
         R = int(pred + 12)
         found = _ncc_search(gray_v, patch, x, y, R)
         if not found or found[2] < 0.75 or found[3] < 0.08:  # weak or ambiguous match
+            continue
+        # a match on another element (similar texture next door) says nothing about this one
+        if idv is not None and idv[int(found[1]), int(found[0])] != el_index:
             continue
         errs.append(math.hypot(found[0] - px, found[1] - py)); preds.append(pred)
         if len(errs) >= n:

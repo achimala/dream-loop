@@ -80,9 +80,10 @@ export function installDream({ THREE, renderer, scene, camera, render, params = 
 
   // Render each tagged element as a flat code color: R = index, G = index ^ 0x5A, B = 255. Untagged = black.
   // View offset (novel-view checks): applied around every harness render, camera-local metres + degrees.
-  let viewOffset = null;
+  let viewOffset = null, applying = false;
   function withView(fn) {
-    if (!viewOffset) return fn();
+    if (!viewOffset || applying) return fn();
+    applying = true;
     const p = camera.position.clone(), q = camera.quaternion.clone();
     camera.translateX(viewOffset.dx || 0); camera.translateY(viewOffset.dy || 0); camera.translateZ(viewOffset.dz || 0);
     camera.rotateY(((viewOffset.yaw || 0) * Math.PI) / 180); camera.rotateX(((viewOffset.pitch || 0) * Math.PI) / 180);
@@ -93,8 +94,12 @@ export function installDream({ THREE, renderer, scene, camera, render, params = 
       camera.quaternion.setFromEuler(new THREE.Euler(((viewOffset.look || 0) * Math.PI) / 180, heading, 0, 'YXZ'));
     }
     camera.updateMatrixWorld(true);
-    try { return fn(); } finally { camera.position.copy(p); camera.quaternion.copy(q); camera.updateMatrixWorld(true); }
+    try { return fn(); } finally { camera.position.copy(p); camera.quaternion.copy(q); camera.updateMatrixWorld(true); applying = false; }
   }
+  // While a harness view is set, every render of this camera uses it, including the scene's own animation loop:
+  // otherwise a loop frame drawn between the harness render and its screenshot shows the unmoved view.
+  const origRender = renderer.render.bind(renderer);
+  renderer.render = (s, c) => (viewOffset && c === camera && !applying ? withView(() => origRender(s, c)) : origRender(s, c));
   const renderView = () => withView(render);
 
   let idTarget = null, depthTarget = null;
