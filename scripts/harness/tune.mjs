@@ -199,11 +199,34 @@ try {
     console.log(`  ${k.padEnd(28)} ${fmt(a)} -> ${fmt(b)}${edge < 0.02 || edge > 0.98 ? '   <- AT BOUND: widen min/max and rerun' : ''}`);
   }
   if (improved && !arg('no-write')) {
-    const saved = fs.existsSync(paramsFile) ? JSON.parse(fs.readFileSync(paramsFile, 'utf8')) : {};
-    for (const k of keys) saved[k] = +bestVals[k].toPrecision(6);
-    fs.mkdirSync(path.dirname(paramsFile), { recursive: true });
-    fs.writeFileSync(paramsFile, JSON.stringify(saved, null, 1) + '\n');
-    console.log(`wrote ${path.relative(process.cwd(), paramsFile)}`);
+    // Write each value where the runtime reads it LAST (params/<prefix>.json overrides params.json), or a saved value
+    // can be silently shadowed by an older one.
+    const byFile = new Map();
+    for (const k of keys) {
+      const pf = path.join(root, 'params', `${k.split('.')[0]}.json`);
+      const file = arg('params-file') ? paramsFile : fs.existsSync(pf) ? pf : paramsFile;
+      if (!byFile.has(file)) byFile.set(file, {});
+      byFile.get(file)[k] = +bestVals[k].toPrecision(6);
+    }
+    for (const [file, kv] of byFile) {
+      const saved = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
+      Object.assign(saved, kv);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify(saved, null, 1) + '\n');
+      console.log(`wrote ${path.relative(process.cwd(), file)}`);
+    }
+    // Verify: a fresh load of the saved state must reproduce the tuned result.
+    const fresh = await openScene(browser, port, page, tgt.w, tgt.h);
+    const px = await fresh.page.evaluate(() => window.__dream.pixels());
+    const img = decodePixels(px);
+    const chk = terms.match ? matchLoss(MP, img.rgb).match : imageLoss(T, img.rgb, lossOpts).loss;
+    const want = terms.match ? best.r.mt : best.r.loss;
+    if (Math.abs(chk - want) > Math.max(0.3, Math.abs(want) * 0.01)) {
+      console.log(`WARNING: reloaded scene gives ${chk.toFixed(3)} but the tuned state gave ${want.toFixed(3)}: some saved value `
+        + `is shadowed or not applied at load (duplicate param names? values applied only via set()?). Fix before trusting this.`);
+      process.exitCode = 4;
+    } else console.log(`verified: reloaded scene reproduces the tuned result (${chk.toFixed(3)})`);
+    await fresh.ctx.close();
   }
   console.log(`before/after: ${path.relative(process.cwd(), outDir)}/{before,after}.png`);
 } catch (e) {
