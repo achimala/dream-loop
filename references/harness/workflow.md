@@ -26,6 +26,7 @@ value. Only measured improvements are kept.
 | `gen_image.py` | Textures, maps, panoramas and asset images through fal (reference crops allowed, any aspect ratio). |
 | `browser.mjs` | One shared headless Chromium for sandboxed agents. |
 | `progress.py` | Charts the ledger; overlays several runs. |
+| `around.py` | Look-around check (with `capture.mjs --around 1`): holes, back faces and camera-locked parts in 11 views away from the target camera. |
 | `rebuild.mjs` | At a plateau: rebuilds the top elements from scratch in parallel fresh agent sessions (git worktrees), merges the winners, scores the result. |
 
 ### The score
@@ -153,5 +154,30 @@ build's own in-session rebuild gained +0.6.
 
 If you can't start agent sessions (no CLI available), rebuild the top element yourself the same way: replace it
 entirely, judge only the final result against the baseline, keep it if the frame `match` improved.
+
+## After the match: a world, not a still
+
+Matching one frame optimizes one viewpoint. The next stage makes it a real place, with its own numbers and ratchet;
+the target-view `match` is a guard throughout: a change may cost it at most 1.0.
+
+### 5. Generalize: look around
+
+The target shows one view. Everything outside it, beside it and behind it must exist too, built for any camera.
+
+1. `node $H/capture.mjs --root . --out .dream-loop/captures/<label> --around 1`, then `score.py` (target view) and
+   `uv run $H/around.py .dream-loop <capture> --label <label> --score <score report.json>`. It renders 11 views
+   (turned 45-180 deg either way, looking up and down, a step forward and back) and reports `completeness`
+   (100 - mean % of the view below the horizon that shows nothing or only sky), back faces per element, and
+   camera-locked parts. Look at its `sheet.jpg`.
+2. Fix the worst views first:
+   - Ground and terrain continue past the frame in every direction, in the style the target implies (its
+     materials, vegetation and lighting), with real geometry, not a backdrop.
+   - Measured shells become solids: rock, cliffs, walls and terrain get backs, sides and thickness. Thin things
+     (leaves, cloth, banners, water sheets) may show their back; solid things may not.
+   - The sky covers the whole sphere, consistent with the target's (same sun, palette, cloud style).
+   - Nothing may be fixed to the screen or decided from the target camera's pose.
+3. Ratchet: `around.py --prev <last kept around report> --score <score report>`. Keep a change if completeness
+   rose by >= 0.5 (or it fixed a camera-locked part) and the target view fell by no more than 1.0.
+4. Exit when completeness >= 95, or it rises less than 2 in 10 minutes.
 
 Show the user compare.jpg and `progress.py`. Don't stop because it "looks close".

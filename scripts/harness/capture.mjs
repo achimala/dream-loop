@@ -97,6 +97,50 @@ try {
     await pg.evaluate(() => window.__dream.setView(null));
     await pg.evaluate(() => window.__dream.frame());
   }
+  // --around: look-around views (turn about world up, look up/down, step forward/back) for around.py, which checks
+  // that the scene is complete and real away from the target camera: holes, shells seen from behind, camera-locked parts.
+  const around = [];
+  if (depth && arg('around')) {
+    const ds = Array.from(depth.f32).filter((v) => v > 0).sort((a, b) => a - b);
+    const step = 0.5 * (ds.length ? ds[Math.floor(ds.length * 0.2)] : 1);
+    const offs = [-135, -90, -45, 45, 90, 135, 180].map((t) => ({ name: `turn${t < 0 ? 'L' : 'R'}${Math.abs(t)}`, turn: t, look: 0 }))
+      .concat([{ name: 'lookdown', turn: 0, look: -35 }, { name: 'lookup', turn: 0, look: 25 },
+               { name: 'forward', dz: -step, turn: 0, look: 0 }, { name: 'back', dz: step, turn: 0, look: 0 }]);
+    const hasFacing = await pg.evaluate(() => typeof window.__dream.facingPixels === 'function');
+    for (const v of offs) {
+      const dir = path.join(out, 'around', v.name);
+      await pg.evaluate((o) => window.__dream.setView(o), v);
+      await pg.evaluate(() => window.__dream.frame());
+      await passes(dir);
+      if (hasFacing) {
+        const px = await pg.evaluate(() => window.__dream.facingPixels());
+        const buf = Buffer.from(px.data, 'base64'), rgba = new Uint8Array(px.w * px.h * 4);
+        for (let y = 0; y < px.h; y++) buf.copy(rgba, y * px.w * 4, (px.h - 1 - y) * px.w * 4, (px.h - y) * px.w * 4);
+        writePNG(path.join(dir, 'facing.png'), px.w, px.h, rgba);
+      }
+      await pg.evaluate(() => window.__dream.frame());
+      await pg.screenshot({ path: path.join(dir, 'beauty.png') });
+      fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify({ camera: await pg.evaluate(() => window.__dream.camera()), offset: v, size: [W, H] }, null, 1));
+      around.push(v);
+    }
+    await pg.evaluate(() => window.__dream.setView(null));
+    await pg.evaluate(() => window.__dream.frame());
+  }
+  // --clip: frames from the target camera at several times (seconds) for alive.py's motion checks. The scene must
+  // animate from dream.time(); setTime() moves the frozen capture clock.
+  const clip = [];
+  if (arg('clip') && await pg.evaluate(() => typeof window.__dream.setTime === 'function')) {
+    const times = String(arg('clip')) === '1' ? [0, 0.5, 1, 1.0333, 1.5, 2, 2.5, 3, 3.5, 4] : String(arg('clip')).split(',').map(Number);
+    fs.mkdirSync(path.join(out, 'clip'), { recursive: true });
+    for (const t of times) {
+      await pg.evaluate((x) => { window.__dream.setTime(x); window.__dream.frame(); }, t);
+      await pg.evaluate(() => new Promise((r) => requestAnimationFrame(() => r())));
+      await pg.evaluate((x) => { window.__dream.setTime(x); window.__dream.frame(); }, t);
+      await pg.screenshot({ path: path.join(out, 'clip', `t${t.toFixed(4)}.png`) });
+      clip.push(t);
+    }
+    await pg.evaluate(() => { window.__dream.setTime(0); window.__dream.frame(); });
+  }
   const meta = {
     camera: await pg.evaluate(() => window.__dream.camera()),
     params: await pg.evaluate(() => window.__dream.values()),
@@ -105,11 +149,11 @@ try {
     unknown_tags: tagged.filter((t) => !(t in indexMap)),
     page_errors: errors.slice(0, 20),
     load_ms: loadMs, frame_ms: Math.round(frameMs * 10) / 10, size: [W, H],
-    depth: depth ? { w: depth.w, h: depth.h } : null, views,
+    depth: depth ? { w: depth.w, h: depth.h } : null, views, around, clip,
     target_read_violations: violations,
   };
   fs.writeFileSync(path.join(out, 'meta.json'), JSON.stringify(meta, null, 1));
-  console.log(`captured ${out}  (${W}x${H}, load ${(loadMs / 1000).toFixed(1)}s, frame ${meta.frame_ms}ms${tagged.length ? `, ids for ${tagged.length} elements` : ', no element tags'}${depth ? ', depth' : ''}${views.length ? `, ${views.length} novel views` : ''})`);
+  console.log(`captured ${out}  (${W}x${H}, load ${(loadMs / 1000).toFixed(1)}s, frame ${meta.frame_ms}ms${tagged.length ? `, ids for ${tagged.length} elements` : ', no element tags'}${depth ? ', depth' : ''}${views.length ? `, ${views.length} novel views` : ''}${around.length ? `, ${around.length} look-around views` : ''})`);
   if (meta.untagged_target_elements.length) console.log(`  untagged target elements: ${meta.untagged_target_elements.join(', ')}`);
   if (meta.unknown_tags.length) console.log(`  tags not in regions.json: ${meta.unknown_tags.join(', ')}`);
   if (errors.length) console.log(`  page errors (${errors.length}):\n   ${errors.slice(0, 5).join('\n   ')}`);

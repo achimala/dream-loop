@@ -22,7 +22,7 @@
 export function installDream({ THREE, renderer, scene, camera, render, params = {}, apply = () => {}, hud = null, paramFiles = null }) {
   const url = new URL(location.href);
   const capture = url.searchParams.has('capture');
-  const frozenT = parseFloat(url.searchParams.get('t') || '0');
+  let frozenT = parseFloat(url.searchParams.get('t') || '0');
   const t0 = performance.now();
   const values = Object.fromEntries(Object.entries(params).map(([k, v]) => [k, v.value]));
   const elements = new Map(); // id -> Set<Object3D>
@@ -36,7 +36,7 @@ export function installDream({ THREE, renderer, scene, camera, render, params = 
     .then(() => apply({ ...values }));
 
   const idShader = (THREE, depthMode = false) => new THREE.ShaderMaterial({
-    defines: depthMode ? { DEPTH_MODE: 1 } : {},
+    defines: depthMode === 'facing' ? { FACING_MODE: 1 } : depthMode ? { DEPTH_MODE: 1 } : {},
     uniforms: { idColor: { value: new THREE.Vector3() }, map: { value: null }, useMap: { value: 0 }, cutoff: { value: 0.5 } },
     vertexShader: `
       #include <common>
@@ -65,6 +65,8 @@ export function installDream({ THREE, renderer, scene, camera, render, params = 
         if (useMap > 0.5 && texture2D(map, vUv).a < cutoff) discard;
         #ifdef DEPTH_MODE
           gl_FragColor = vec4(vViewZ, 0.0, 0.0, 1.0);
+        #elif defined(FACING_MODE)
+          gl_FragColor = vec4(gl_FrontFacing ? 1.0 : 0.0, gl_FrontFacing ? 0.0 : 1.0, 0.0, 1.0);
         #else
           gl_FragColor = vec4(idColor, 1.0);
         #endif
@@ -84,6 +86,12 @@ export function installDream({ THREE, renderer, scene, camera, render, params = 
     const p = camera.position.clone(), q = camera.quaternion.clone();
     camera.translateX(viewOffset.dx || 0); camera.translateY(viewOffset.dy || 0); camera.translateZ(viewOffset.dz || 0);
     camera.rotateY(((viewOffset.yaw || 0) * Math.PI) / 180); camera.rotateX(((viewOffset.pitch || 0) * Math.PI) / 180);
+    if (viewOffset.turn || viewOffset.look) {
+      // look-around views: level the camera, turn about world up, then look up/down (degrees)
+      const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+      const heading = Math.atan2(-fwd.x, -fwd.z) + ((viewOffset.turn || 0) * Math.PI) / 180;
+      camera.quaternion.setFromEuler(new THREE.Euler(((viewOffset.look || 0) * Math.PI) / 180, heading, 0, 'YXZ'));
+    }
     camera.updateMatrixWorld(true);
     try { return fn(); } finally { camera.position.copy(p); camera.quaternion.copy(q); camera.updateMatrixWorld(true); }
   }
@@ -100,7 +108,7 @@ export function installDream({ THREE, renderer, scene, camera, render, params = 
       const idx = id != null ? indexMap[id] || 0 : 0;
       if (o.isSprite || o.isLine || o.isPoints) { saved.push([o, o.material, o.visible]); o.visible = false; return; }
       const srcMat = Array.isArray(o.material) ? o.material[0] : o.material;
-      const key = `${idx}|${srcMat && srcMat.map ? srcMat.map.uuid : ''}|${srcMat ? srcMat.side : 0}`;
+      const key = `${depthMode}|${idx}|${srcMat && srcMat.map ? srcMat.map.uuid : ''}|${srcMat ? srcMat.side : 0}`;
       let m = cache.get(key);
       if (!m) {
         m = idShader(THREE, depthMode);
@@ -119,13 +127,14 @@ export function installDream({ THREE, renderer, scene, camera, render, params = 
     renderer.setClearColor(0x000000, 1);
     if (toTarget) {
       const size = renderer.getDrawingBufferSize(new THREE.Vector2());
-      const cur = depthMode ? depthTarget : idTarget;
+      const isDepth = depthMode === true;
+      const cur = isDepth ? depthTarget : idTarget;
       let rt = cur;
       if (!rt || rt.width !== size.x || rt.height !== size.y) {
         rt && rt.dispose();
         rt = new THREE.WebGLRenderTarget(size.x, size.y, { samples: 0, depthBuffer: true,
-          type: depthMode ? THREE.FloatType : THREE.UnsignedByteType, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter });
-        if (depthMode) depthTarget = rt; else idTarget = rt;
+          type: isDepth ? THREE.FloatType : THREE.UnsignedByteType, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter });
+        if (isDepth) depthTarget = rt; else idTarget = rt;
       }
       renderer.setRenderTarget(rt);
     } else renderer.setRenderTarget(null);
@@ -192,6 +201,19 @@ export function installDream({ THREE, renderer, scene, camera, render, params = 
       for (let i = 0; i < buf.length; i += CH) s += String.fromCharCode.apply(null, buf.subarray(i, i + CH));
       return { w, h, data: btoa(s), flipY: true };
     },
+    // Which visible pixels are back faces (R = front, G = back, black = nothing drawn). Look-around checks use it to
+    // find shells seen from behind.
+    facingPixels() {
+      drawIds({}, true, 'facing');
+      const w = idTarget.width, h = idTarget.height, buf = new Uint8Array(w * h * 4);
+      renderer.readRenderTargetPixels(idTarget, 0, 0, w, h, buf);
+      let s = ''; const CH = 0x8000;
+      for (let i = 0; i < buf.length; i += CH) s += String.fromCharCode.apply(null, buf.subarray(i, i + CH));
+      renderView();
+      return { w, h, data: btoa(s), flipY: true };
+    },
+    // Capture mode: move the frozen clock (seconds), for motion checks. Scenes must read dream.time() every frame.
+    setTime(t) { frozenT = t; },
     showIds(indexMap) { if (hud) hud.style.visibility = 'hidden'; drawIds(indexMap); },
     // ID pass read straight from the GPU (exact codes; screenshots can be color-managed)
     idPixels(indexMap) {
