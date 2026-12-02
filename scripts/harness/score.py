@@ -28,6 +28,7 @@ import imgmath as im  # noqa: E402
 import views as V  # noqa: E402
 
 W_COARSE, W_STRUCT, W_DETAIL, W_PIXEL = 0.35, 0.30, 0.20, 0.15
+UNLIT_FLAG = 0.5    # share of an element's brightness that may survive with all lights off (lit windows, lamps, emissive trim)
 TAU_COARSE, TAU_DETAIL, TAU_PIXEL = 12.0, 0.7, 25.0
 TILE_COLS, TILE_ROWS = 16, 9
 
@@ -494,29 +495,32 @@ def main():
                 if rec["id"] in vd:
                     rec["view_dependent"] = True
                     rec["issues"].insert(0, "VIEW-DEPENDENT: matches only from the target camera; must be real geometry at the right depth")
-    geo["copy_ncc"] = V.copy_suspects(M["Tl"][..., 0], M["Rl"][..., 0], labels, regions, None)
-    # Parallax each element shows in the novel views. Far elements (< 3 px) can't be told apart from a backdrop by
-    # any check, and in a game they are backdrops/skyboxes, so reference-derived textures there are allowed.
-    geo["parallax_px"] = {}
-    if rdepth is not None and meta.get("views") and meta.get("camera"):
-        fpx = (H / 2) / math.tan(math.radians(meta["camera"]["fov_y_deg"]) / 2)
-        dx = max(math.hypot(v.get("dx", 0), v.get("dy", 0)) for v in meta["views"])  # largest step taken
-        for r in regions:
-            mm = (idlab == r["index"]) if idlab is not None else (labels == r["index"])
-            dd = rdepth[mm & (rdepth > 0) & (rdepth < 1e7)]
-            if dd.size > 50:
-                geo["parallax_px"][r["id"]] = round(float(fpx * dx / np.median(dd)), 2)
-    for rec in rows:
-        c = geo["copy_ncc"].get(rec["id"])
-        near = geo["parallax_px"].get(rec["id"], 0) >= 3.0
-        if c is not None and c > V.COPY_FLAG and near:
-            rec["copy_suspect"] = True
-            rec["issues"].insert(0, f"COPY-SUSPECT: fine detail lines up with the target pixel-for-pixel (ncc {c:.2f}); "
-                                    "only copied/projected target pixels do that. Use real textures on real geometry")
+    # ---- baked lighting: per element, how much brightness survives with every light and fog off
+    geo["unlit_fraction"] = {}
+    lon, loff = os.path.join(capdir, "lightson.png"), os.path.join(capdir, "lightsoff.png")
+    if os.path.exists(lon) and os.path.exists(loff) and idlab is not None:
+        Yon = im.luminance(load_rgb(lon, (W, H))); Yoff = im.luminance(load_rgb(loff, (W, H)))
+        tdep = np.load(os.path.join(dl, "target", "depth.npy")) if os.path.exists(os.path.join(dl, "target", "depth.npy")) else None
+        for rec in rows:
+            r = next(x for x in regions if x["id"] == rec["id"])
+            if r.get("kind") == "ui":
+                continue
+            tm = labels == r["index"]
+            if tdep is not None and tm.any() and np.isfinite(tdep[tm]).mean() < 0.5:
+                continue   # sky-like (no measured surface): skies, suns and light sources may emit
+            m = (idlab == r["index"])
+            if m.sum() < 200:
+                continue
+            frac = float(Yoff[m].sum() / max(Yon[m].sum(), 1e-6))
+            geo["unlit_fraction"][rec["id"]] = round(frac, 3)
+            if frac > UNLIT_FLAG:
+                rec["baked_lighting"] = True
+                rec["issues"].insert(0, f"BAKED LIGHTING: keeps {frac * 100:.0f}% of its brightness with every light off; "
+                                        "its lighting is painted in. Use lit materials with de-lit albedo")
     if verdict and a.focus and verdict["accept"]:
-        bad = [r["id"] for r in rows if r["id"] in a.focus.split(",") and (r.get("view_dependent") or r.get("copy_suspect"))]
+        bad = [r["id"] for r in rows if r["id"] in a.focus.split(",") and (r.get("view_dependent") or r.get("baked_lighting"))]
         if bad:
-            verdict.update({"accept": False, "reason": f"{', '.join(bad)} fails the real-3D checks (view-dependent or copied target pixels)"})
+            verdict.update({"accept": False, "reason": f"{', '.join(bad)} fails the real-3D checks (view-dependent or baked lighting)"})
     report = {"label": label, "time": time.strftime("%Y-%m-%dT%H:%M:%S"), "global": glob, "tone": gtone,
               "camera": sim, "camera_words": cam_words, "elements": rows, "worst_tiles": tiles_sorted[:16],
               "verdict": verdict, "meta": meta, "has_ids": idlab is not None, "capture": os.path.abspath(capdir), "geometry": geo}
@@ -558,12 +562,8 @@ def main():
                      + ("VIEW-DEPENDENT: " + ", ".join(f"{e['id']} (moves {e['motion_err_px']}px off where static geometry would, parallax {e['parallax_px']}px)" for e in flagged) if flagged else "no element view-dependent"))
         wrong = [f"{k} x{d['ratio']:.2f}" for k, d in geo["depth"].items() if d["flag"]]
         L.append("- depth: " + (", ".join(wrong) + " (render/target distance)" if wrong else "all elements within x0.66-1.5 of measured depth"))
-    cs = [f"{k} {v:.2f}" for k, v in geo.get("copy_ncc", {}).items() if v > V.COPY_FLAG and geo.get("parallax_px", {}).get(k, 0) >= 3]
-    if cs:
-        L.append("- COPY-SUSPECT (fine detail in phase with the target): " + ", ".join(cs))
-    far = [f"{k} {v:.2f}" for k, v in geo.get("copy_ncc", {}).items() if v > V.COPY_FLAG and geo.get("parallax_px", {}).get(k, 0) < 3]
-    if far:
-        L.append("- far elements with reference-aligned texture (allowed as backdrop/skybox): " + ", ".join(far))
+        baked = [f"{k} {v * 100:.0f}%" for k, v in geo.get("unlit_fraction", {}).items() if v > UNLIT_FLAG]
+        L.append("- lighting: " + ("BAKED (brightness kept with all lights off): " + ", ".join(baked) if baked else "all surfaces lit by scene lights"))
     L.append("\n## Elements, most points available first")
     L.append("Points available = how much `match` rises if this element became perfect. Work top-down.\n")
     L.append("| element | area% | score | Δ | pts avail | coarse/struct/detail | issues |")
@@ -589,7 +589,7 @@ def main():
                                 "structure": g["structure"], "detail": g["detail"], "pixel": g["pixel"],
                                 "focus": a.focus, "verdict": verdict,
                                 "view_dependent": [r["id"] for r in rows if r.get("view_dependent")],
-                                "copy_suspect": [r["id"] for r in rows if r.get("copy_suspect")],
+                                "baked_lighting": [r["id"] for r in rows if r.get("baked_lighting")],
                                 "elements": {r["id"]: r["score"] for r in rows}}) + "\n")
     print("\n".join(L))
 

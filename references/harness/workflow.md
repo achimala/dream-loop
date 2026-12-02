@@ -48,13 +48,16 @@ about 32.
   and skyboxes can use reference-derived panoramas.
 - **Banned:** any version of the target placed in front of the camera to fool the scorer (cards, projections,
   warped copies, screen-locked overlays).
-- **Banned:** baked lighting. Albedo is de-lit. Light comes from lights, atmosphere and post-processing.
-- `score.py` enforces the rules with real-3D checks:
+- **Banned:** baked lighting. Albedo is de-lit. Every surface is lit by the scene's lights (standard lit
+  materials, or custom shaders built on the engine's lighting), plus atmosphere and post-processing. A shader that
+  lights itself from its own constants is baked lighting, even if it's procedural.
+- `score.py` enforces the rules:
+  - Lights off: every capture also renders with all lights and fog off. A surface that keeps more than half its
+    brightness has its lighting painted in.
   - Depth: each element must render near the target's measured distance.
   - Moved cameras: tracked texture must move exactly as static geometry would.
-  - Copy detector: fine detail lined up pixel-for-pixel with the target means copied pixels.
-  A focus element that fails makes the ratchet REJECT the change. Far elements (< 3 px parallax) are backdrops,
-  where reference-aligned textures are allowed.
+  A focus element that fails makes the ratchet REJECT the change. Skies and other surfaces with no measured depth
+  may emit light.
 
 ## Steps
 

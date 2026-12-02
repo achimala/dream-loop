@@ -62,6 +62,17 @@ try {
     return null;
   };
   const depth = await passes(out);
+  // lights-off pass for the baked-lighting check
+  if (await pg.evaluate(() => typeof window.__dream.lightsOffPixels === 'function')) {
+    const px = await pg.evaluate(() => window.__dream.lightsOffPixels());
+    const buf = Buffer.from(px.data, 'base64'), rgba = new Uint8Array(px.w * px.h * 4);
+    for (let y = 0; y < px.h; y++) buf.copy(rgba, y * px.w * 4, (px.h - 1 - y) * px.w * 4, (px.h - y) * px.w * 4);
+    writePNG(path.join(out, 'lightsoff.png'), px.w, px.h, rgba);
+    const on = await pg.evaluate(() => window.__dream.pixels());
+    const b2 = Buffer.from(on.data, 'base64'), rgba2 = new Uint8Array(on.w * on.h * 4);
+    for (let y = 0; y < on.h; y++) b2.copy(rgba2, y * on.w * 4, (on.h - 1 - y) * on.w * 4, (on.h - y) * on.w * 4);
+    writePNG(path.join(out, 'lightson.png'), on.w, on.h, rgba2);   // same canvas path, for a like-for-like ratio
+  }
   const views = [];
   if (depth && String(arg('views', 'auto')) !== 'none') {
     // offsets in scene units, scaled by the near-field depth so the parallax test means the same at any scale

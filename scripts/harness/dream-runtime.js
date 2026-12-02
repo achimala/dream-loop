@@ -156,6 +156,19 @@ export function installDream({ THREE, renderer, scene, camera, render, params = 
     frame() { renderView(); },
     // Novel views: {dx, dy, dz} camera-local metres, {yaw, pitch} degrees. null restores the authored view.
     setView(v) { viewOffset = v; },
+    // Beauty frame with every light, environment light and fog switched off. Lit materials go dark; anything still
+    // bright has its lighting painted in (unlit/emissive textures). Used by score.py's baked-lighting check.
+    lightsOffPixels() {
+      const saved = [];
+      scene.traverse((o) => { if (o.isLight) { saved.push([o, o.intensity]); o.intensity = 0; } });
+      const env = scene.environment, fog = scene.fog, bgi = scene.backgroundIntensity;
+      scene.environment = null; scene.fog = null;
+      try { return api.pixels(); } finally {
+        for (const [o, v] of saved) o.intensity = v;
+        scene.environment = env; scene.fog = fog; if (bgi !== undefined) scene.backgroundIntensity = bgi;
+        renderView();
+      }
+    },
     // Linear view-space depth (metres along the view axis) per pixel, Float32 base64; 0 where nothing was drawn.
     depthPixels() {
       drawIds({}, true, true);
