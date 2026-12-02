@@ -129,8 +129,22 @@ Repeat:
 
 The decision is numeric:
 - **Plateau:** after the first 20 minutes, run `uv run $H/progress.py .dream-loop --plateau` every few
-  iterations. When it reports PLATEAU (best `match` up less than 0.5 in 10 minutes), stop. Most of the gain
-  arrives early, and the slow tail costs more than it returns.
+  iterations. When it reports PLATEAU (best `match` up less than 0.5 in 10 minutes), small edits have stopped
+  paying. Don't tweak further: **rebuild** (below). Stop when a rebuild fails to beat the baseline.
 - **Budget:** stop when the user's time or cost budget is spent.
+
+### Rebuild on plateau
+
+At a plateau, the element with the most points available is usually stuck in a local optimum that edits can't leave.
+Rebuilding it from scratch measurably works: three independent rebuilds of a plateaued element each gained ~1.5
+frame points in 25 minutes, where the loop had gained 0.2 in its last 10.
+
+1. Commit or back up the current build: it is the baseline.
+2. Take the element with the most points available. Replace its implementation entirely (rewrite its modules, new
+   geometry from `depth_mesh.py`, new assets) rather than editing it. Leave every other element alone.
+3. Build the whole replacement before judging it: individual steps don't need ACCEPT. Use the focus pack, tune it,
+   and score with `--prev <baseline report> --focus <id>` as often as useful. Budget about 25 minutes.
+4. Keep the rebuild if the final frame `match` beats the baseline; otherwise restore the baseline. Then rescore,
+   resume the loop, and rebuild the next plateau's top element. Stop when a rebuild doesn't beat its baseline.
 
 Show the user compare.jpg and `progress.py`. Don't stop because it "looks close".
