@@ -29,17 +29,34 @@ value. Only measured improvements are kept.
 
 ### The score
 
-`match` (0-100) is 100 × (1 - mean per-pixel error). Each pixel's error is a weighted sum:
+`match`: 100 is the target, 0 is a blank image filled with the target's mean color. Unrelated pictures score near or
+below 0. Each pixel's error is a weighted sum:
 - 35% coarse color (16 px blur, CIELAB): color, lighting, layout.
 - 30% structure (mid-scale SSIM): shapes and edges.
 - 20% detail (amount of 1-8 px texture, not its position).
-- 15% raw pixel difference.
+- 15% pixel difference (~2 px).
 
-For each element, the report gives "points available" (how much `match` rises if the element were perfect)
-and directions: EV, hue, chroma, contrast, missing or excess detail, and from the ID pass, IoU and pixels to
-move or scale. It also gives worst tiles, the camera correction in degrees, focus packs and the ratchet verdict.
-Reference points: the target 100; the target blurred 3 px about 85; zoomed out 5% about 64; a flat gray image
-about 32.
+Before the error is measured, every region may slide up to 16 px to its best local alignment, and the slide costs a
+small placement penalty. A 3D build is never registered to the pixel. Small misplacement therefore costs a little,
+not as much as wrong content: what moves the score is the right things, in the right colors and light, in roughly
+the right places. Each element row shows its `slide` in px.
+
+For each element, the report gives its score (100 = like the target, 0 = like blank), "points available" (how much
+`match` rises if the element were perfect) and directions: EV, hue, chroma, contrast, missing or excess detail, and
+from the ID pass, IoU and pixels to move or scale. It also gives worst tiles, the camera correction in degrees, focus
+packs and the ratchet verdict.
+
+Calibration (measured on two targets):
+
+| image | match |
+|---|---:|
+| the target shifted 4 px | ~96 |
+| the target warped by 12 px | ~89 |
+| an image-model redraw that looks identical | ~73 |
+| a redraw with the same layout, different details | ~55 |
+| a heavy redraw (layout partly changed) | ~43 |
+| a different picture of the same genre | ~20 |
+| blank / unrelated picture | ≤0 |
 
 ## Rules
 

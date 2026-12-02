@@ -11,11 +11,16 @@
 scene runtime). Writes <project>/.dream-loop/scores/<label>/ with report.md (read this), report.json, compare.jpg,
 heat.png and optional packs/<element>/ focus packs for subagents. Appends a line to .dream-loop/ledger.jsonl.
 
-Headline `match` (0-100) = 100 * (1 - mean per-pixel error), where per-pixel error is a weighted sum of:
-  coarse    (35%) color/lighting/layout: CIELAB dE of 16px-blurred images          -> should converge to ~0
-  structure (30%) shapes/edges: 1 - SSIM of mid-scale luminance                     -> should converge to ~0
-  detail    (20%) amount of texture at 1-8px scales: |log2 band-energy ratio|      -> tolerant to texture phase
-  pixel     (15%) raw full-res CIELAB dE                                            -> the literal pixel metric
+Headline `match`: 100 = the target, 0 = a blank image filled with the target's mean colour (unrelated pictures land
+near or below 0). Per-pixel error is a weighted sum of:
+  coarse    (35%) color/lighting/layout: CIELAB dE of 16px-blurred images
+  structure (30%) shapes/edges: 1 - SSIM of mid-scale luminance
+  detail    (20%) amount of texture at 1-8px scales: |log2 band-energy ratio| (tolerant to texture phase)
+  pixel     (15%) CIELAB dE at ~2px
+measured after each region slides up to 16 px to its best local alignment (slide.py): a rebuild is never registered
+to the pixel, so small misplacement costs a little (a placement penalty) instead of as much as wrong content.
+Calibration: target shifted 4 px ~96, warped 12 px ~90, an identical-looking image-model redraw ~73, a redraw with
+the same layout and different details ~55, a heavy redraw ~40, a different picture of the same genre ~20.
 Every point lost is attributed to an element (target masks) and a tile, so "points available" says exactly where
 the remaining error lives.
 """
@@ -26,6 +31,9 @@ from PIL import Image, ImageDraw, ImageFont
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import imgmath as im  # noqa: E402
 import views as V  # noqa: E402
+import slide as SL  # noqa: E402
+METRIC = 2          # score version (v1: no slide tolerance, no blank normalization)
+FLOOR = 0.15        # minimum mean blank error per pixel when normalizing an element (flat-coloured regions)
 
 W_COARSE, W_STRUCT, W_DETAIL, W_PIXEL = 0.35, 0.30, 0.20, 0.15
 UNLIT_FLAG = 0.5    # share of an element's brightness that may survive with all lights off (lit windows, lamps, emissive trim)
@@ -59,27 +67,30 @@ def error_maps(T, R):
     ratios = [np.log2((r + eps) / (t + eps)) for r, t in zip(bR, bT)]
     det = np.mean([np.abs(r) for r in ratios], 0)
     dE_p = np.linalg.norm(Tl - Rl, axis=-1)
-    e_c = 1 - np.exp(-dE_c / TAU_COARSE)
-    e_s = np.clip(1 - ssim, 0, 1)
-    e_d = 1 - np.exp(-det / TAU_DETAIL)
-    e_p = 1 - np.exp(-dE_p / TAU_PIXEL)
-    e = W_COARSE * e_c + W_STRUCT * e_s + W_DETAIL * e_d + W_PIXEL * e_p
+    v = SL.v2_maps(T, R)
+    # e: per-pixel error normalized so that match = 100*(1 - mean(e)); raw/flat: un-normalized error of the render and
+    # of the blank image (per-element normalization); e_*/f_*: components of the render and the blank image.
     return dict(Tl=Tl, Rl=Rl, Tc=Tc, Rc=Rc, dE_c=dE_c, ssim=ssim, ratios=ratios, det=det, dE_p=dE_p,
-                e_c=e_c, e_s=e_s, e_d=e_d, e_p=e_p, e=e,
+                e=v["e"], raw=v["raw"], flat=v["flat"], slide=v["slide"], place=v["place"],
+                e_c=v["c_coarse"], e_s=v["c_structure"], e_d=v["c_detail"], e_p=v["c_pixel"],
+                f_c=v["f_coarse"], f_s=v["f_structure"], f_d=v["f_detail"], f_p=v["f_pixel"],
                 Ty=im.luminance(T), Ry=im.luminance(R))
 
 
 def subscores(M, mask=None):
     sel = (lambda a: a[mask]) if mask is not None else (lambda a: a.ravel())
-    e = sel(M["e"])
-    if e.size == 0:
+    raw = sel(M["raw"])
+    if raw.size == 0:
         return None
+    def norm(e, f):  # 100 = target, 0 = blank image, within this region
+        return round(100 * (1 - float(e.sum()) / max(float(f.sum()), FLOOR * e.size)), 2)
     return {
-        "score": round(100 * (1 - float(e.mean())), 2),
-        "coarse": round(100 * (1 - float(sel(M["e_c"]).mean())), 2),
-        "structure": round(100 * (1 - float(sel(M["e_s"]).mean())), 2),
-        "detail": round(100 * (1 - float(sel(M["e_d"]).mean())), 2),
-        "pixel": round(100 * (1 - float(sel(M["e_p"]).mean())), 2),
+        "score": norm(raw, sel(M["flat"])) if mask is not None else round(100 * (1 - float(sel(M["e"]).mean())), 2),
+        "coarse": norm(sel(M["e_c"]), sel(M["f_c"])),
+        "structure": norm(sel(M["e_s"]), sel(M["f_s"])),
+        "detail": norm(sel(M["e_d"]), sel(M["f_d"])),
+        "pixel": norm(sel(M["e_p"]), sel(M["f_p"])),
+        "slide_px": round(float(sel(M["slide"]).mean()), 1),
         "dE_coarse": round(float(sel(M["dE_c"]).mean()), 2),
         "ssim": round(float(sel(M["ssim"]).mean()), 3),
         "dE_pixel": round(float(sel(M["dE_p"]).mean()), 2),
@@ -234,7 +245,7 @@ def placement_words(p):
 
 # ------------------------------------------------------------------------------------------------ outputs
 def heat_rgb(e):
-    x = np.clip(e / 0.6, 0, 1)
+    x = np.clip(e / 1.0, 0, 1)
     r = np.clip(1.5 * x, 0, 1); g = np.clip(1.5 * x - 0.5, 0, 1); b = np.clip(0.6 - x, 0, 0.6) * 0.6
     return (np.stack([r, g, b], -1) * 255).astype(np.uint8)
 
@@ -435,6 +446,19 @@ def main():
 
     # previous / verdict
     prev = json.load(open(a.prev)) if a.prev else None
+    if prev and prev.get("metric") != METRIC:
+        # scored with an older metric: rescore its capture so the comparison is like for like
+        pcap = prev.get("capture")
+        if pcap and os.path.exists(os.path.join(pcap, "beauty.png")):
+            Mq = error_maps(T, load_rgb(os.path.join(pcap, "beauty.png"), (W, H)))
+            prev["global"] = subscores(Mq)
+            for x in prev["elements"]:
+                r = next((q for q in regions if q["id"] == x["id"]), None)
+                if r is not None and (labels == r["index"]).any():
+                    x.update(subscores(Mq, labels == r["index"]))
+            prev["metric"] = METRIC
+        else:
+            print("WARNING: --prev was scored with an older metric and its capture is gone; deltas are not comparable")
     verdict = None
     if prev:
         dm = glob["score"] - prev["global"]["score"]
@@ -521,7 +545,7 @@ def main():
         bad = [r["id"] for r in rows if r["id"] in a.focus.split(",") and (r.get("view_dependent") or r.get("baked_lighting"))]
         if bad:
             verdict.update({"accept": False, "reason": f"{', '.join(bad)} fails the real-3D checks (view-dependent or baked lighting)"})
-    report = {"label": label, "time": time.strftime("%Y-%m-%dT%H:%M:%S"), "global": glob, "tone": gtone,
+    report = {"label": label, "time": time.strftime("%Y-%m-%dT%H:%M:%S"), "metric": METRIC, "global": glob, "tone": gtone,
               "camera": sim, "camera_words": cam_words, "elements": rows, "worst_tiles": tiles_sorted[:16],
               "verdict": verdict, "meta": meta, "has_ids": idlab is not None, "capture": os.path.abspath(capdir), "geometry": geo}
     json.dump(report, open(os.path.join(out, "report.json"), "w"), indent=1)
@@ -565,13 +589,14 @@ def main():
         baked = [f"{k} {v * 100:.0f}%" for k, v in geo.get("unlit_fraction", {}).items() if v > UNLIT_FLAG]
         L.append("- lighting: " + ("BAKED (brightness kept with all lights off): " + ", ".join(baked) if baked else "all surfaces lit by scene lights"))
     L.append("\n## Elements, most points available first")
-    L.append("Points available = how much `match` rises if this element became perfect. Work top-down.\n")
-    L.append("| element | area% | score | Δ | pts avail | coarse/struct/detail | issues |")
-    L.append("|---|---:|---:|---:|---:|---|---|")
+    L.append("Points available = how much `match` rises if this element became perfect. Work top-down. "
+             "Scores: 100 = target, 0 = blank. slide = how far (px) its regions sit from their best alignment.\n")
+    L.append("| element | area% | score | Δ | pts avail | coarse/struct/detail | slide | issues |")
+    L.append("|---|---:|---:|---:|---:|---|---:|---|")
     for r in rows:
         d = f"{r['score'] - pm[r['id']]['score']:+.1f}" if r["id"] in pm else ""
         L.append(f"| {r['id']} | {r['area_pct']:.1f} | {r['score']:.1f} | {d} | {r['points_available']:.2f} | "
-                 f"{r['coarse']:.0f}/{r['structure']:.0f}/{r['detail']:.0f} | {'; '.join(r['issues'][:5]) or 'ok'} |")
+                 f"{r['coarse']:.0f}/{r['structure']:.0f}/{r['detail']:.0f} | {r.get('slide_px', 0):.0f}px | {'; '.join(r['issues'][:5]) or 'ok'} |")
     L.append(f"\n## Worst tiles ({TILE_COLS}x{TILE_ROWS} grid, ~{W // TILE_COLS}px each)")
     for t in tiles_sorted[:10]:
         L.append(f"- {t['tile']} box {t['box']} score {t['score']:.0f} [{t['element']}] main error: {t['main_error']}"
@@ -585,7 +610,7 @@ def main():
     open(os.path.join(out, "report.md"), "w").write("\n".join(L) + "\n")
     if not a.no_ledger:
         with open(os.path.join(dl, "ledger.jsonl"), "a") as f:
-            f.write(json.dumps({"label": label, "time": report["time"], "match": g["score"], "coarse": g["coarse"],
+            f.write(json.dumps({"label": label, "time": report["time"], "metric": METRIC, "match": g["score"], "coarse": g["coarse"],
                                 "structure": g["structure"], "detail": g["detail"], "pixel": g["pixel"],
                                 "focus": a.focus, "verdict": verdict,
                                 "view_dependent": [r["id"] for r in rows if r.get("view_dependent")],

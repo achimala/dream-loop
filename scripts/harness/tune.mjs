@@ -187,7 +187,9 @@ try {
   const outDir = path.join(dl, 'tune', label);
   fs.mkdirSync(outDir, { recursive: true });
   const bestVals = toVals(best.u);
-  const improved = best.f < start.loss - 1e-4;
+  // the search reuses each region's slide between full searches; decide on exact (full) values
+  const exact = (r) => (terms.match && !(lossOpts.colorW || lossOpts.edgeW) ? matchLoss(MP, r.img.rgb, { full: true }).loss * 10 * terms.match : r.loss);
+  const improved = exact(best.r) < exact(start) - 1e-4;
   writePNG(path.join(outDir, 'before.png'), tgt.w, tgt.h, rgbToRGBA(start.img));
   writePNG(path.join(outDir, 'after.png'), tgt.w, tgt.h, rgbToRGBA(best.r.img));
   fs.writeFileSync(path.join(outDir, 'log.json'), JSON.stringify({ keys, start: { loss: start.loss, dE: start.dE, ncc: start.ncc, values: toVals(x0) },
@@ -219,8 +221,8 @@ try {
     const fresh = await openScene(browser, port, page, tgt.w, tgt.h);
     const px = await fresh.page.evaluate(() => window.__dream.pixels());
     const img = decodePixels(px);
-    const chk = terms.match ? matchLoss(MP, img.rgb).match : imageLoss(T, img.rgb, lossOpts).loss;
-    const want = terms.match ? best.r.mt : best.r.loss;
+    const chk = terms.match ? matchLoss(MP, img.rgb, { full: true }).match : imageLoss(T, img.rgb, lossOpts).loss;
+    const want = terms.match ? matchLoss(MP, best.r.img.rgb, { full: true }).match : best.r.loss;
     if (Math.abs(chk - want) > Math.max(0.3, Math.abs(want) * 0.01)) {
       console.log(`WARNING: reloaded scene gives ${chk.toFixed(3)} but the tuned state gave ${want.toFixed(3)}: some saved value `
         + `is shadowed or not applied at load (duplicate param names? values applied only via set()?). Fix before trusting this.`);

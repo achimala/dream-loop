@@ -250,42 +250,100 @@ export function bandEnergies(L, w, h, sigmas = [0.5, 1, 2]) {
 }
 // ---- the score itself: same four parts, weights and curves as score.py, at tune resolution ----
 // Optimizing this (and not a proxy) means whatever tune.mjs improves, score.py's `match` improves too.
+// Score v2 (see slide.py): every region may slide up to 16 px (full res) to its best local alignment before its
+// error is measured, plus a small placement penalty; then normalized so a blank mean-colour image = 0, target = 100.
+// The tuner tries slides 8 px apart (score.py: 4 px) to stay fast.
+const SLIDE_PX = 16, TUNE_STEP_PX = 8, WINDOW_PX = 24, PLACE_W = 0.045;
+function prepMaps(lab, w, h, sc) {
+  const n = w * h, L = channel(lab, n, 0);
+  const coarse = [0, 1, 2].map((c) => blur1(channel(lab, n, c), w, h, 8 * sc));
+  const Ls = blur1(L, w, h, 2 * sc);
+  const sg = Math.max(0.75, 6 * sc);
+  const mu = blur1(Ls, w, h, sg);
+  const LL = new Float32Array(n); for (let i = 0; i < n; i++) LL[i] = Ls[i] * Ls[i];
+  const ss = blur1(LL, w, h, sg), vr = new Float32Array(n); for (let i = 0; i < n; i++) vr[i] = ss[i] - mu[i] * mu[i];
+  const bands = bandEnergies(L, w, h, [0.5, 1, 2].map((v) => Math.max(0.5, v * sc * 2)));
+  const px = [0, 1, 2].map((c) => blur1(channel(lab, n, c), w, h, Math.max(0.5, 1 * sc)));
+  return { coarse, Ls, mu, vr, bands, px };
+}
+// per-pixel components (raw, 0..1) of render maps R read through index map `map` (the slide); writes into o
+function comps(T, R, w, h, map, sg, o) {
+  const n = w * h, AB = new Float32Array(n);
+  for (let i = 0; i < n; i++) AB[i] = T.Ls[i] * R.Ls[map[i]];
+  const sAB = blur1(AB, w, h, sg);
+  const Tc0 = T.coarse[0], Tc1 = T.coarse[1], Tc2 = T.coarse[2], Rc0 = R.coarse[0], Rc1 = R.coarse[1], Rc2 = R.coarse[2];
+  const Tp0 = T.px[0], Tp1 = T.px[1], Tp2 = T.px[2], Rp0 = R.px[0], Rp1 = R.px[1], Rp2 = R.px[2];
+  const Tb = T.bands, Rb = R.bands;
+  for (let i = 0; i < n; i++) {
+    const j = map[i];
+    const a = Rc0[j] - Tc0[i], b = Rc1[j] - Tc1[i], c = Rc2[j] - Tc2[i];
+    o.c[i] = 1 - Math.exp(-Math.sqrt(a * a + b * b + c * c) / 12);
+    const mA = T.mu[i], mB = R.mu[j], cov = sAB[i] - mA * mB;
+    const ssim = ((2 * mA * mB + 1) * (2 * cov + 9)) / ((mA * mA + mB * mB + 1) * (T.vr[i] + R.vr[j] + 9));
+    o.s[i] = ssim > 1 ? 0 : ssim < 0 ? 1 : 1 - ssim;
+    const oct = Math.abs(Math.log2((Rb[0][j] + 0.6) / (Tb[0][i] + 0.6))) + Math.abs(Math.log2((Rb[1][j] + 0.6) / (Tb[1][i] + 0.6)))
+      + Math.abs(Math.log2((Rb[2][j] + 0.6) / (Tb[2][i] + 0.6)));
+    o.d[i] = 1 - Math.exp(-(oct / 3) / 0.7);
+    const pa = Rp0[j] - Tp0[i], pb = Rp1[j] - Tp1[i], pc = Rp2[j] - Tp2[i];
+    o.p[i] = 1 - Math.exp(-Math.sqrt(pa * pa + pb * pb + pc * pc) / 25);
+  }
+}
+function slideMap(w, h, dy, dx) {
+  const m = new Int32Array(w * h);
+  for (let y = 0; y < h; y++) { const yy = Math.min(h - 1, Math.max(0, y - dy)) * w;
+    for (let x = 0; x < w; x++) m[y * w + x] = yy + Math.min(w - 1, Math.max(0, x - dx)); }
+  return m;
+}
+const newComps = (n) => ({ c: new Float32Array(n), s: new Float32Array(n), d: new Float32Array(n), p: new Float32Array(n) });
 export function prepMatch(tgt, weight, scale) {
   const { w, h, rgb } = tgt, n = w * h, lab = toLab(rgb, n);
-  const L = channel(lab, n, 0);
   const sc = Math.max(scale, 0.0625);
-  const coarse = [0, 1, 2].map((c) => blur1(channel(lab, n, c), w, h, 8 * sc));
-  const Ls = blur1(L, w, h, 2 * sc);
-  const bands = bandEnergies(L, w, h, [0.5, 1, 2].map((v) => Math.max(0.5, v * sc * 2)));
-  return { w, h, n, lab, coarse, Ls, bands, weight, sc };
+  const T = prepMaps(lab, w, h, sc);
+  // blank image of the target's mean colour: the zero point
+  const mean = [0, 0, 0]; for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) mean[c] += rgb[i * 3 + c] / n;
+  const flatRgb = new Float32Array(n * 3); for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) flatRgb[i * 3 + c] = mean[c];
+  const F = prepMaps(toLab(flatRgb, n), w, h, sc);
+  const sg = Math.max(0.75, 6 * sc);
+  const f = newComps(n);
+  comps(T, F, w, h, slideMap(w, h, 0, 0), sg, f);
+  let fl = 0, ws = 0, fc = 0, fs = 0, fd = 0, fp = 0;
+  for (let i = 0; i < n; i++) { const wt = weight[i]; if (!wt) continue; ws += wt;
+    fl += wt * (0.35 * f.c[i] + 0.30 * f.s[i] + 0.20 * f.d[i] + 0.15 * f.p[i]); fc += wt * f.c[i]; fs += wt * f.s[i]; fd += wt * f.d[i]; fp += wt * f.p[i]; }
+  const R_ = Math.max(1, Math.round(SLIDE_PX * sc)), st = Math.max(1, Math.round(TUNE_STEP_PX * sc));
+  const shifts = [];
+  for (let dy = -R_; dy <= R_; dy += st) for (let dx = -R_; dx <= R_; dx += st)
+    if (Math.hypot(dy, dx) <= R_) shifts.push({ dy, dx, pen: PLACE_W * Math.hypot(dy, dx) / R_, map: slideMap(w, h, dy, dx) });
+  return { w, h, n, T, weight, sc, sg, shifts, win: WINDOW_PX * sc, field: null, age: 0,
+           flat: Math.max(fl, 0.15 * ws), flatParts: [fc, fs, fd, fp].map((v) => Math.max(v, 0.15 * ws)) };
 }
-export function matchLoss(P, rgb) {
-  const { w, h, n, weight, sc } = P;
-  const lab = toLab(rgb, n);
-  const coarse = [0, 1, 2].map((c) => blur1(channel(lab, n, c), w, h, 8 * sc));
-  const L = channel(lab, n, 0);
-  const Ls = blur1(L, w, h, 2 * sc);
-  const bands = bandEnergies(L, w, h, [0.5, 1, 2].map((v) => Math.max(0.5, v * sc * 2)));
-  // SSIM on mid-scale luminance (sigma 6 px at full res)
-  const sg = Math.max(0.75, 6 * sc), C1 = 1, C2 = 9;
-  const mA = blur1(P.Ls, w, h, sg), mB = blur1(Ls, w, h, sg);
-  const AA = new Float32Array(n), BB = new Float32Array(n), AB = new Float32Array(n);
-  for (let i = 0; i < n; i++) { AA[i] = P.Ls[i] * P.Ls[i]; BB[i] = Ls[i] * Ls[i]; AB[i] = P.Ls[i] * Ls[i]; }
-  const sAA = blur1(AA, w, h, sg), sBB = blur1(BB, w, h, sg), sAB = blur1(AB, w, h, sg);
-  let tot = 0, ws = 0, ec = 0, es = 0, ed = 0, ep = 0;
+// Full search picks every window's best slide (slow, ~13 slides). Between full searches (every REFRESH calls) the last
+// slide field is reused (one pass). Pass {full: true} for an exact, cache-free value (verification).
+const REFRESH = 12;
+export function matchLoss(P, rgb, opts = {}) {
+  const { w, h, n, weight, sc, sg } = P;
+  const R = prepMaps(toLab(rgb, n), w, h, sc);
+  const o = newComps(n), best = { ...newComps(n), pen: new Float32Array(n) };
+  if (opts.full || !P.field || P.age >= REFRESH) {
+    const bestEs = new Float32Array(n).fill(Infinity), field = new Uint8Array(n), e = new Float32Array(n);
+    P.shifts.forEach((S, k) => {
+      comps(P.T, R, w, h, S.map, sg, o);
+      for (let i = 0; i < n; i++) e[i] = 0.35 * o.c[i] + 0.30 * o.s[i] + 0.20 * o.d[i] + 0.15 * o.p[i] + S.pen;
+      const es = blur1(e, w, h, P.win);
+      for (let i = 0; i < n; i++) if (es[i] < bestEs[i]) { bestEs[i] = es[i]; field[i] = k; best.c[i] = o.c[i]; best.s[i] = o.s[i]; best.d[i] = o.d[i]; best.p[i] = o.p[i]; best.pen[i] = S.pen; }
+    });
+    if (!opts.full) { P.field = field; P.age = 0; }
+  } else {
+    P.age++;
+    const map = new Int32Array(n);
+    for (let i = 0; i < n; i++) { const S = P.shifts[P.field[i]]; map[i] = S.map[i]; best.pen[i] = S.pen; }
+    comps(P.T, R, w, h, map, sg, best);
+  }
+  let tot = 0, ec = 0, es_ = 0, ed = 0, ep = 0;
   for (let i = 0; i < n; i++) {
     const wt = weight[i]; if (!wt) continue;
-    const a = coarse[0][i] - P.coarse[0][i], b = coarse[1][i] - P.coarse[1][i], c = coarse[2][i] - P.coarse[2][i];
-    const eC = 1 - Math.exp(-Math.sqrt(a * a + b * b + c * c) / 12);
-    const va = sAA[i] - mA[i] * mA[i], vb = sBB[i] - mB[i] * mB[i], cov = sAB[i] - mA[i] * mB[i];
-    const ssim = ((2 * mA[i] * mB[i] + C1) * (2 * cov + C2)) / ((mA[i] * mA[i] + mB[i] * mB[i] + C1) * (va + vb + C2));
-    const eS = Math.min(1, Math.max(0, 1 - ssim));
-    let oct = 0; for (let k = 0; k < 3; k++) oct += Math.abs(Math.log2((bands[k][i] + 0.6) / (P.bands[k][i] + 0.6)));
-    const eD = 1 - Math.exp(-(oct / 3) / 0.7);
-    const pa = lab[i * 3] - P.lab[i * 3], pb = lab[i * 3 + 1] - P.lab[i * 3 + 1], pc = lab[i * 3 + 2] - P.lab[i * 3 + 2];
-    const eP = 1 - Math.exp(-Math.sqrt(pa * pa + pb * pb + pc * pc) / 25);
-    tot += wt * (0.35 * eC + 0.30 * eS + 0.20 * eD + 0.15 * eP); ws += wt;
-    ec += wt * eC; es += wt * eS; ed += wt * eD; ep += wt * eP;
+    tot += wt * (0.35 * best.c[i] + 0.30 * best.s[i] + 0.20 * best.d[i] + 0.15 * best.p[i] + best.pen[i]);
+    ec += wt * best.c[i]; es_ += wt * best.s[i]; ed += wt * best.d[i]; ep += wt * best.p[i];
   }
-  return { loss: tot / ws, match: 100 * (1 - tot / ws), parts: [ec, es, ed, ep].map((v) => 100 * (1 - v / ws)) };
+  const loss = tot / P.flat;
+  return { loss, match: 100 * (1 - loss), parts: [ec, es_, ed, ep].map((v, k) => 100 * (1 - v / P.flatParts[k])) };
 }
