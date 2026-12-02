@@ -26,6 +26,7 @@ value. Only measured improvements are kept.
 | `gen_image.py` | Textures, maps, panoramas and asset images through fal (reference crops allowed, any aspect ratio). |
 | `browser.mjs` | One shared headless Chromium for sandboxed agents. |
 | `progress.py` | Charts the ledger; overlays several runs. |
+| `rebuild.mjs` | At a plateau: rebuilds the top elements from scratch in parallel fresh agent sessions (git worktrees), merges the winners, scores the result. |
 
 ### The score
 
@@ -135,16 +136,22 @@ The decision is numeric:
 
 ### Rebuild on plateau
 
-At a plateau, the element with the most points available is usually stuck in a local optimum that edits can't leave.
-Rebuilding it from scratch measurably works: three independent rebuilds of a plateaued element each gained ~1.5
-frame points in 25 minutes, where the loop had gained 0.2 in its last 10.
+At a plateau, the elements with the most points available are stuck in local optima that edits can't leave.
+Rebuilding them from scratch, each in a fresh agent session, measurably works: on a plateaued build (40.1), three
+parallel 25-minute rebuilds of its top elements gained +0.9, +1.9 and +1.3 alone and +4.3 merged, while the same
+build's own in-session rebuild gained +0.6.
 
-1. Commit or back up the current build: it is the baseline.
-2. Take the element with the most points available. Replace its implementation entirely (rewrite its modules, new
-   geometry from `depth_mesh.py`, new assets) rather than editing it. Leave every other element alone.
-3. Build the whole replacement before judging it: individual steps don't need ACCEPT. Use the focus pack, tune it,
-   and score with `--prev <baseline report> --focus <id>` as often as useful. Budget about 25 minutes.
-4. Keep the rebuild if the final frame `match` beats the baseline; otherwise restore the baseline. Then rescore,
-   resume the loop, and rebuild the next plateau's top element. Stop when a rebuild doesn't beat its baseline.
+1. `node $H/rebuild.mjs start --root . --baseline <latest accepted report.json> --elements <top 3 by points
+   available> [--cli codex|claude] [--model <id>]`. It commits the build as the baseline, gives each element a git
+   worktree and a fresh agent session with one job: replace that element's implementation (25 minutes).
+2. `node $H/rebuild.mjs status --root .` every few minutes. Don't do the workers' jobs yourself meanwhile.
+3. `node $H/rebuild.mjs merge --root .` merges every rebuild that beat the baseline (best first), then captures and
+   scores the merged build. On a merge conflict it stops and says how to resolve it (keep both sides' removals and
+   both sides' additions); resolve, commit, rerun merge.
+4. Keep the merged build if it beats the baseline. Resume the loop from it, and rebuild again at the next plateau.
+   Stop when a round of rebuilds doesn't beat its baseline.
+
+If you can't start agent sessions (no CLI available), rebuild the top element yourself the same way: replace it
+entirely, judge only the final result against the baseline, keep it if the frame `match` improved.
 
 Show the user compare.jpg and `progress.py`. Don't stop because it "looks close".
