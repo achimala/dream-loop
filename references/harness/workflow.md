@@ -111,7 +111,9 @@ Repeat:
 ### 4. Exit
 
 The decision is numeric:
-- **Plateau:** stop when two hours (or your budget) of iterations raise `match` by less than one point.
+- **Plateau:** after the first 20 minutes, run `uv run $H/progress.py .dream-loop --plateau` every few
+  iterations. When it reports PLATEAU (best `match` up less than 0.5 in 10 minutes), stop. Most of the gain
+  arrives early, and the slow tail costs more than it returns.
 - **Budget:** stop when the user's time or cost budget is spent.
 
 Show the user compare.jpg and `progress.py`. Don't stop because it "looks close".

@@ -7,7 +7,7 @@
     uv run progress.py <project>/.dream-loop [--out progress.png]                one run: frame + every element
     uv run progress.py <a>/.dream-loop <b>/.dream-loop --labels A,B --out x.png  several runs overlaid (compare skill versions)
 """
-import argparse, json, os
+import argparse, json, os, sys
 from datetime import datetime
 import matplotlib
 matplotlib.use("Agg")
@@ -41,8 +41,21 @@ def main():
     ap.add_argument("dl", nargs="+")
     ap.add_argument("--labels", default=None)
     ap.add_argument("--out", default=None)
+    ap.add_argument("--plateau", action="store_true", help="print whether the best match rose >= --min-gain in the last "
+                    "--window minutes; exit 0 = still converging, 3 = plateau (stop)")
+    ap.add_argument("--window", type=float, default=10); ap.add_argument("--min-gain", type=float, default=0.5)
     a = ap.parse_args()
     runs = [load(d) for d in a.dl]
+    if a.plateau:
+        rows = runs[0]; end = rows[-1]["_min"]
+        best = max(r["match"] for r in rows)
+        before = [r["match"] for r in rows if r["_min"] <= end - a.window]
+        if not before:
+            print(f"converging: under {a.window:.0f} minutes of history (best {best:.2f})"); sys.exit(0)
+        gain = best - max(before)
+        if gain < a.min_gain:
+            print(f"PLATEAU: best {best:.2f}, +{gain:.2f} in the last {a.window:.0f} min (< {a.min_gain}). Stop."); sys.exit(3)
+        print(f"converging: best {best:.2f}, +{gain:.2f} in the last {a.window:.0f} min"); sys.exit(0)
     if len(runs) > 1:
         labels = a.labels.split(",") if a.labels else [os.path.basename(os.path.dirname(os.path.abspath(d))) for d in a.dl]
         fig, ax = plt.subplots(figsize=(11, 6)); fig.patch.set_facecolor("#111"); style(ax)
