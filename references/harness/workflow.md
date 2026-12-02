@@ -27,6 +27,7 @@ value. Only measured improvements are kept.
 | `browser.mjs` | One shared headless Chromium for sandboxed agents. |
 | `progress.py` | Charts the ledger; overlays several runs. |
 | `around.py` | Look-around check (with `capture.mjs --around 1`): holes, back faces and camera-locked parts in 11 views away from the target camera. |
+| `alive.py` | Motion check (with `capture.mjs --clip 1`): does each planned motion move smoothly, does anything flicker, does every frame keep the look. |
 | `rebuild.mjs` | At a plateau: rebuilds the top elements from scratch in parallel fresh agent sessions (git worktrees), merges the winners, scores the result. |
 
 ### The score
@@ -157,8 +158,8 @@ entirely, judge only the final result against the baseline, keep it if the frame
 
 ## After the match: a world, not a still
 
-Matching one frame optimizes one viewpoint. The next stage makes it a real place, with its own numbers and ratchet;
-the target-view `match` is a guard throughout: a change may cost it at most 1.0.
+Matching one frame optimizes one viewpoint at one instant. Two more stages make it a real place. Each has its own
+numbers and ratchet, and the target-view `match` is a guard throughout: a change may cost it at most 1.0.
 
 ### 5. Generalize: look around
 
@@ -179,5 +180,28 @@ The target shows one view. Everything outside it, beside it and behind it must e
 3. Ratchet: `around.py --prev <last kept around report> --score <score report>`. Keep a change if completeness
    rose by >= 0.5 (or it fixed a camera-locked part) and the target view fell by no more than 1.0.
 4. Exit when completeness >= 95, or it rises less than 2 in 10 minutes.
+
+### 6. Alive: motion
+
+A still-optimized scene is frozen. Make it feel alive, the way a player notices in the first ten seconds.
+
+1. Write `.dream-loop/motion.json`: `{"motions": [{"element": "<id>", "motion": "<what moves and how>", "size":
+   "subtle|medium|large"}]}`. Be creative and specific, like the game's art director. Go element by element, then
+   add the life the target implies but can't show:
+   - wind in foliage, grass, hair, cloth, banners;
+   - water flow, foam, ripples, spray, drips;
+   - clouds drifting, light shafts shimmering, distant birds;
+   - mist and dust drifting, embers, pollen, insects;
+   - lights flickering, signals pulsing, screens and machines working;
+   - characters breathing, shifting weight, glancing around.
+   Add one or two small surprises a player would smile at. Every motion is plausible for this world, sized to the
+   scale, continuous (no visible loop seams), and moves `subtle` (breathing, slow drift), `medium` (sway, flow) or
+   `large` (crossing birds, swinging lamps). Elements with no entry stay still.
+2. Animate from `dream.time()` only (the capture clock), with params for speed and amplitude.
+3. `node $H/capture.mjs ... --clip 1` renders t = 0-4 s from the target camera. `uv run $H/alive.py .dream-loop
+   <capture> --label <label> --prev <last kept alive report>` checks every plan entry moves enough without
+   jitter, that nothing flickers, and that no frame falls more than 1.5 below the t = 0 still. Look at its
+   `motion.jpg`. Keep a change if more plan entries pass with no new flicker and the still holds.
+4. Exit when every plan entry passes.
 
 Show the user compare.jpg and `progress.py`. Don't stop because it "looks close".
