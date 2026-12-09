@@ -14,6 +14,8 @@ An agent skill that builds a game, app, or scene with impressive visuals, by cre
 
 `npx skills add achimala/dream-loop`, or clone into your agent's skills directory, or paste the link into your agent and tell it to figure it out.
 
+You can also [run Dream Loop online](https://socialistic.ai/en/skill/dream-loop-576d71?utm_source=github&utm_medium=readme&utm_campaign=20261204-3d-modeling-social-skills&utm_content=hyperlink) to generate a target frame and test the critic loop on your own 3D prompt before setting up local tools.
+
 ## Prerequisites
 
 You need an AI agent with:
