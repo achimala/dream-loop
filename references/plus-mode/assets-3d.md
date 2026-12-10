@@ -14,6 +14,8 @@ If unallowed or you can't find the model you need, move on to 2.
 
 The recommendation is fal.ai. Check your environment for a Fal API key. If present, use it.
 
+If there is no Fal key but `MESHY_API_KEY` is present, or the user asks for Meshy, use Meshy instead: read [meshy.md](../meshy.md) and use its batch helper and two recipes the same way. They fill the same strong and small model roles below.
+
 For Fal requests, read [fal.md](fal.md) and use the bundled batch helper. Use Fal’s HTTP API or SDK through the shell. Only report Fal as unavailable after an actual request fails and reasonable recovery fails, or credentials/access are absent.
 
 This does not count as "downloading assets". You are allowed to do this, even if the user says not to download internet assets (that refers to 1 above, not this).
