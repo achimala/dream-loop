@@ -1,3 +1,5 @@
+[English](README.md) | [简体中文](README.zh-CN.md)
+
 # dream-loop
 
 By [@anshuc](https://x.com/anshuc).
